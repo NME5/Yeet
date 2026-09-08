@@ -10,6 +10,7 @@ constexpr UINT startCommand = 1001;
 constexpr UINT stopCommand = 1002;
 constexpr UINT statusCommand = 1003;
 constexpr UINT exitCommand = 1004;
+constexpr UINT restartCommand = 1005;
 
 void reportError(HWND window, const wchar_t* operation, DWORD code) {
     const std::wstring text = std::wstring(operation) + L"\n\n" + win32Error(code);
@@ -119,6 +120,7 @@ void Tray::showMenu(HWND window) {
     if (!menu ||
         !AppendMenuW(menu.get(), MF_STRING, startCommand, L"Start Services") ||
         !AppendMenuW(menu.get(), MF_STRING, stopCommand, L"Stop Services") ||
+        !AppendMenuW(menu.get(), MF_STRING, restartCommand, L"Restart Services") ||
         !AppendMenuW(menu.get(), MF_STRING, statusCommand, L"Status") ||
         !AppendMenuW(menu.get(), MF_SEPARATOR, 0, nullptr) ||
         !AppendMenuW(menu.get(), MF_STRING, exitCommand, L"Exit Yeet")) {
@@ -138,6 +140,7 @@ void Tray::showMenu(HWND window) {
     switch (command) {
     case startCommand: showResult(window, services_.startAll()); break;
     case stopCommand: showResult(window, services_.stopAll()); break;
+    case restartCommand: showResult(window, services_.restartAll()); break;
     case statusCommand: showResult(window, services_.status()); break;
     case exitCommand: DestroyWindow(window); break;
     default: break; // Menu dismissed.

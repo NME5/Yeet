@@ -17,7 +17,8 @@ class Console {
 public:
     Console() : out_(GetStdHandle(STD_OUTPUT_HANDLE)), err_(GetStdHandle(STD_ERROR_HANDLE)) {
         // Cache inherited pipe/file handles: AttachConsole can replace the standard handles.
-        attached_ = AttachConsole(ATTACH_PARENT_PROCESS) != FALSE;
+        if (!usable(out_) || !usable(err_))
+            attached_ = AttachConsole(ATTACH_PARENT_PROCESS) != FALSE;
         if (!usable(out_)) out_ = GetStdHandle(STD_OUTPUT_HANDLE);
         if (!usable(err_)) err_ = GetStdHandle(STD_ERROR_HANDLE);
     }
@@ -69,8 +70,9 @@ bool writeCli(std::wstring_view message, bool error) {
 }
 
 int runCli(int argc, wchar_t* const* argv, const ServiceManager& services) {
-    ServiceResult result{2, L"Invalid arguments. Use yeet --help for usage."};
+    ServiceResult result{2, L"Expected exactly one command. Use yeet --help for usage."};
     if (argc == 2) {
+        result = {2, L"Unknown command. Use yeet --help for usage."};
         const std::wstring_view command(argv[1]);
         if (command == L"--help" || command == L"-h") {
             result = {0,
@@ -79,7 +81,7 @@ int runCli(int argc, wchar_t* const* argv, const ServiceManager& services) {
                 L"  start         Start Services placeholder\n"
                 L"  stop          Stop Services placeholder\n"
                 L"  restart       Restart Services placeholder\n"
-                L"  status        Show Phase 1 service status\n"
+                L"  status        Show service status (no services configured)\n"
                 L"  --help, -h    Show this help\n"
                 L"  --version     Show version\n\n"
                 L"Exit codes: 0 success, 1 runtime/output failure, 2 invalid arguments,\n"

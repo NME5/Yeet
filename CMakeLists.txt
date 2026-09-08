@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(Yeet VERSION 0.1.0 LANGUAGES CXX)
+project(Yeet VERSION 0.2.0 LANGUAGES CXX)
 
 if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR "Yeet requires MSVC targeting x64 Windows.")
@@ -26,11 +26,10 @@ target_link_libraries(yeet PRIVATE user32 shell32)
 
 include(CTest)
 if(BUILD_TESTING)
-    add_test(NAME cli_help COMMAND yeet --help)
-    set_tests_properties(cli_help PROPERTIES PASS_REGULAR_EXPRESSION "Usage: yeet")
-    add_test(NAME cli_version COMMAND yeet --version)
-    set_tests_properties(cli_version PROPERTIES PASS_REGULAR_EXPRESSION "Yeet ${PROJECT_VERSION}")
-    add_test(NAME cli_status COMMAND yeet status)
-    set_tests_properties(cli_status PROPERTIES PASS_REGULAR_EXPRESSION "No services are configured")
-    set_tests_properties(cli_help cli_version cli_status PROPERTIES TIMEOUT 10)
+    find_program(POWERSHELL_EXECUTABLE NAMES powershell pwsh REQUIRED)
+    add_test(NAME cli_smoke COMMAND "${POWERSHELL_EXECUTABLE}"
+        -NoProfile -ExecutionPolicy Bypass
+        -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/Smoke.ps1"
+        -Exe "$<TARGET_FILE:yeet>" -ExpectedVersion "${PROJECT_VERSION}" -CliOnly)
+    set_tests_properties(cli_smoke PROPERTIES TIMEOUT 60)
 endif()

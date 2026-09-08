@@ -9,7 +9,7 @@ struct ServiceResult {
     std::wstring_view message;
 };
 
-// Phase 1 intentionally owns no processes and reports no invented running state.
+// The placeholder backend owns no processes and reports no invented running state.
 // UI and CLI use this same backend; process management belongs here later.
 class ServiceManager {
 public:

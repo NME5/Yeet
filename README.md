@@ -92,11 +92,11 @@ Through it, I am exploring native Windows development, application architecture,
 
 ## Status
 
-**Phase 1: native tray application and CLI skeleton.**
+**Phase 2: dependency-free CLI and shared service backend.**
 
 Running `yeet` creates one hidden Win32 window and a notification-area icon.
-Right-click the icon for **Start Services**, **Stop Services**, **Status**, and
-**Exit Yeet**. Windows may initially place the icon in the notification overflow.
+Right-click the icon for **Start Services**, **Stop Services**, **Restart Services**,
+**Status**, and **Exit Yeet**. Windows may initially place the icon in the notification overflow.
 The current icon is the shared Windows application icon. Clicking it shows status.
 Exit Yeet removes the icon and closes the process; launching Yeet again while it
 is running exits successfully without creating another tray instance.
@@ -143,7 +143,7 @@ implemented. Unknown commands and extra arguments are rejected.
 * `0`: success (including placeholder status and an existing tray instance).
 * `1`: runtime failure or inability to write CLI output.
 * `2`: invalid arguments.
-* `3`: service operation not implemented in Phase 1.
+* `3`: service operation not implemented yet.
 
 Normal output goes to stdout; errors go to stderr. Console text uses Unicode;
 redirected output uses UTF-8. This is a Windows GUI-subsystem executable to avoid
@@ -160,8 +160,11 @@ $p.ExitCode
 
 ## Validation
 
-CTest exercises CLI help, version, and placeholder status. For exit-code,
-redirection, Unicode-path, hidden-window, single-instance, and clean-exit checks
+CTest exercises all CLI commands, exact exit codes, stdout/stderr routing,
+invalid and extra arguments, and executable paths containing spaces and Unicode.
+The CLI checks run without a desktop or Explorer; PowerShell is used only by the
+test harness, not by Yeet. Configure with `-DBUILD_TESTING=OFF` to build only Yeet.
+For additional hidden-window, single-instance, and clean-exit checks
 on an interactive Windows desktop with Explorer running:
 
 ```powershell
@@ -169,7 +172,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tests\Smoke.ps1 -Exe build\R
 ```
 
 Close any existing Yeet tray instance first. The script only closes the instance
-it starts. Manually check the tray's right-click menu, all three placeholder
+it starts. Manually check the tray's right-click menu, all four placeholder
 dialogs, dismissal by clicking outside the menu, and **Exit Yeet**. To check real
 Explorer recovery, restart Windows Explorer in Task Manager while Yeet is running
 and confirm that the icon reappears and the menu still works.
@@ -182,7 +185,7 @@ and confirm that the icon reappears and the menu still works.
 * `src/cli/Cli.*`: argument parsing and console/redirected output.
 * `src/ui/Tray.*`: hidden window, message loop, tray lifetime, and native menu.
 
-Phase 1 does not launch, inspect, or stop processes. There is no IPC, configuration
+Phase 2 does not launch, inspect, or stop processes. There is no IPC, configuration
 parser, Nginx integration, installer, or automatic PATH modification. CLI status
 describes the placeholder backend; it does not query the tray process. Both entry
 paths can later use a real service manager, with IPC added when persistent process

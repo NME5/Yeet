@@ -1,4 +1,8 @@
-param([Parameter(Mandatory = $true)][string]$Exe)
+param(
+    [Parameter(Mandatory = $true)][string]$Exe,
+    [string]$ExpectedVersion = '0.2.0',
+    [switch]$CliOnly
+)
 $ErrorActionPreference = 'Stop'
 $exePath = (Resolve-Path -LiteralPath $Exe).Path
 
@@ -28,13 +32,16 @@ function Invoke-Cli([string]$Command, [int]$ExpectedCode, [string]$ExpectedText,
 
 Invoke-Cli '--help' 0 'Usage: yeet'
 Invoke-Cli '-h' 0 'Usage: yeet'
-Invoke-Cli '--version' 0 'Yeet 0.1.0'
+Invoke-Cli '--version' 0 "Yeet $ExpectedVersion"
 Invoke-Cli 'status' 0 'No services are configured'
 Invoke-Cli 'start' 3 'No services were started' $true
 Invoke-Cli 'stop' 3 'No services were stopped' $true
 Invoke-Cli 'restart' 3 'No services were restarted' $true
-Invoke-Cli 'unknown' 2 'Invalid arguments' $true
-Invoke-Cli '--help extra' 2 'Invalid arguments' $true
+Invoke-Cli 'unknown' 2 'Unknown command' $true
+Invoke-Cli '""' 2 'Unknown command' $true
+foreach ($command in @('--help', '--version', 'start', 'stop', 'restart', 'status')) {
+    Invoke-Cli "$command extra" 2 'Expected exactly one command' $true
+}
 
 # Run a copied executable from a directory containing spaces and a Unicode character.
 $testDirectory = Join-Path ([System.IO.Path]::GetDirectoryName($exePath)) ('Yeet smoke ' + [char]0x03A9 + ' ' + [guid]::NewGuid())
@@ -44,12 +51,15 @@ try {
     $exePath = Join-Path $testDirectory 'yeet.exe'
     Copy-Item -LiteralPath $originalExe -Destination $exePath
     Invoke-Cli '--help' 0 'Usage: yeet'
+    Invoke-Cli '--version' 0 "Yeet $ExpectedVersion"
 } finally {
     $exePath = $originalExe
     # Explicit files only; no recursive deletion or user-provided directory removal.
     Remove-Item -LiteralPath (Join-Path $testDirectory 'yeet.exe') -ErrorAction SilentlyContinue
     if (Test-Path -LiteralPath $testDirectory) { [System.IO.Directory]::Delete($testDirectory) }
 }
+
+if ($CliOnly) { return }
 
 Add-Type @'
 using System;
