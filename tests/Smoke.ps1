@@ -1,12 +1,19 @@
 param(
     [Parameter(Mandatory = $true)][string]$Exe,
-    [string]$ExpectedVersion = '0.2.0',
+    [string]$ExpectedVersion = '0.3.0',
     [switch]$CliOnly
 )
 $ErrorActionPreference = 'Stop'
-$exePath = (Resolve-Path -LiteralPath $Exe).Path
+$originalExe = (Resolve-Path -LiteralPath $Exe).Path
+$testDirectory = Join-Path ([IO.Path]::GetDirectoryName($originalExe)) ('Yeet smoke ' + [char]0x03A9 + ' ' + [guid]::NewGuid())
+New-Item -ItemType Directory -Path $testDirectory | Out-Null
+$exePath = Join-Path $testDirectory 'yeet.exe'
+$otherExe = Join-Path $testDirectory 'other.exe'
+$statePath = Join-Path $testDirectory 'Yeet\test-service.state'
+$ownedChildren = New-Object 'System.Collections.Generic.List[System.Diagnostics.Process]'
+$originalAppData = [Environment]::GetEnvironmentVariable('LOCALAPPDATA', 'Process')
 
-function Invoke-Cli([string]$Command, [int]$ExpectedCode, [string]$ExpectedText, [bool]$ErrorOutput = $false) {
+function Start-Cli([string]$Command) {
     $info = New-Object System.Diagnostics.ProcessStartInfo
     $info.FileName = $exePath
     $info.Arguments = $Command
@@ -14,53 +21,136 @@ function Invoke-Cli([string]$Command, [int]$ExpectedCode, [string]$ExpectedText,
     $info.CreateNoWindow = $true
     $info.RedirectStandardOutput = $true
     $info.RedirectStandardError = $true
-    $process = [System.Diagnostics.Process]::Start($info)
+    return [Diagnostics.Process]::Start($info)
+}
+
+function Finish-Cli([Diagnostics.Process]$Process) {
     try {
-        $outTask = $process.StandardOutput.ReadToEndAsync()
-        $errTask = $process.StandardError.ReadToEndAsync()
-        if (!$process.WaitForExit(10000)) { $process.Kill(); throw "CLI timed out: $Command" }
+        $outTask = $Process.StandardOutput.ReadToEndAsync()
+        $errTask = $Process.StandardError.ReadToEndAsync()
+        if (!$Process.WaitForExit(10000)) {
+            $Process.Kill()
+            $Process.WaitForExit()
+            throw 'CLI timed out.'
+        }
         $stdout = $outTask.GetAwaiter().GetResult()
         $stderr = $errTask.GetAwaiter().GetResult()
-        $actual = if ($ErrorOutput) { $stderr } else { $stdout }
-        $other = if ($ErrorOutput) { $stdout } else { $stderr }
-        if ($process.ExitCode -ne $ExpectedCode -or !$actual.Contains($ExpectedText) -or $other.Length -ne 0) {
-            throw "CLI check failed: $Command; exit=$($process.ExitCode); stdout=$stdout; stderr=$stderr"
+        if ($stdout -match 'started \(PID (\d+)\)') {
+            $child = [Diagnostics.Process]::GetProcessById([int]$Matches[1])
+            # Retain a real process handle for failure cleanup, never just a PID.
+            [void]$child.Handle
+            $ownedChildren.Add($child)
         }
-        Write-Output "PASS CLI $Command (exit $ExpectedCode)"
-    } finally { $process.Dispose() }
+        return [pscustomobject]@{ Code = $Process.ExitCode; Out = $stdout; Err = $stderr }
+    } finally { $Process.Dispose() }
 }
 
-Invoke-Cli '--help' 0 'Usage: yeet'
-Invoke-Cli '-h' 0 'Usage: yeet'
-Invoke-Cli '--version' 0 "Yeet $ExpectedVersion"
-Invoke-Cli 'status' 0 'No services are configured'
-Invoke-Cli 'start' 3 'No services were started' $true
-Invoke-Cli 'stop' 3 'No services were stopped' $true
-Invoke-Cli 'restart' 3 'No services were restarted' $true
-Invoke-Cli 'unknown' 2 'Unknown command' $true
-Invoke-Cli '""' 2 'Unknown command' $true
-foreach ($command in @('--help', '--version', 'start', 'stop', 'restart', 'status')) {
-    Invoke-Cli "$command extra" 2 'Expected exactly one command' $true
+function Invoke-Cli([string]$Command, [int]$ExpectedCode, [string]$ExpectedText, [bool]$ErrorOutput = $false) {
+    $result = Finish-Cli (Start-Cli $Command)
+    $actual = if ($ErrorOutput) { $result.Err } else { $result.Out }
+    $other = if ($ErrorOutput) { $result.Out } else { $result.Err }
+    if ($result.Code -ne $ExpectedCode -or !$actual.Contains($ExpectedText) -or $other.Length -ne 0) {
+        throw "CLI check failed: $Command; exit=$($result.Code); stdout=$($result.Out); stderr=$($result.Err)"
+    }
+    Write-Host "PASS CLI $Command (exit $ExpectedCode)"
+    return $actual
 }
 
-# Run a copied executable from a directory containing spaces and a Unicode character.
-$testDirectory = Join-Path ([System.IO.Path]::GetDirectoryName($exePath)) ('Yeet smoke ' + [char]0x03A9 + ' ' + [guid]::NewGuid())
-$originalExe = $exePath
+function Write-Identity([Diagnostics.Process]$Child, [long]$CreationTime) {
+    [byte[]]$record = [BitConverter]::GetBytes([uint32]0x54334559) +
+        [BitConverter]::GetBytes([uint32]$Child.Id) + [BitConverter]::GetBytes($CreationTime)
+    [IO.File]::WriteAllBytes($statePath, $record)
+}
+
 try {
-    New-Item -ItemType Directory -Path $testDirectory | Out-Null
-    $exePath = Join-Path $testDirectory 'yeet.exe'
+    # Inherit the environment directly: CTest may supply Path and PATH together,
+    # which the .NET Framework child-environment dictionary cannot represent.
+    [Environment]::SetEnvironmentVariable('LOCALAPPDATA', $testDirectory, 'Process')
     Copy-Item -LiteralPath $originalExe -Destination $exePath
-    Invoke-Cli '--help' 0 'Usage: yeet'
-    Invoke-Cli '--version' 0 "Yeet $ExpectedVersion"
-} finally {
-    $exePath = $originalExe
-    # Explicit files only; no recursive deletion or user-provided directory removal.
-    Remove-Item -LiteralPath (Join-Path $testDirectory 'yeet.exe') -ErrorAction SilentlyContinue
-    if (Test-Path -LiteralPath $testDirectory) { [System.IO.Directory]::Delete($testDirectory) }
-}
+    [void](Invoke-Cli '--help' 0 'Usage: yeet')
+    [void](Invoke-Cli '-h' 0 'Usage: yeet')
+    [void](Invoke-Cli '--version' 0 "Yeet $ExpectedVersion")
+    [void](Invoke-Cli 'stop' 0 'already stopped')
+    [void](Invoke-Cli 'status' 0 'stopped')
+    [void](Invoke-Cli 'start' 0 'started (PID ')
+    $first = $ownedChildren[$ownedChildren.Count - 1]
+    [void](Invoke-Cli 'status' 0 "running  PID $($first.Id)")
+    [void](Invoke-Cli 'start' 1 'already running' $true)
+    [void](Invoke-Cli 'restart' 0 'started (PID ')
+    if (!$first.WaitForExit(5000)) { throw 'Restart did not stop the original child.' }
+    $restarted = $ownedChildren[$ownedChildren.Count - 1]
+    if ($restarted.Id -eq $first.Id) { throw 'Restart did not replace the child.' }
+    [void](Invoke-Cli 'status' 0 "running  PID $($restarted.Id)")
+    [void](Invoke-Cli 'stop' 0 'stopped')
+    if (!$restarted.WaitForExit(5000)) { throw 'Stop did not terminate the child.' }
+    [void](Invoke-Cli 'stop' 0 'already stopped')
 
-if ($CliOnly) { return }
+    # Every public operation keeps the record exclusively open for its transaction.
+    $lock = [IO.File]::Open($statePath, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+    try {
+        [void](Invoke-Cli 'start' 1 'Win32 error: 32' $true)
+        [void](Invoke-Cli '--help' 0 'Usage: yeet')
+    } finally { $lock.Dispose() }
 
+    $concurrent = @()
+    try {
+        for ($index = 0; $index -lt 6; ++$index) { $concurrent += Start-Cli 'start' }
+        $outcomes = @($concurrent | ForEach-Object { Finish-Cli $_ })
+        $concurrent = @()
+        if (@($outcomes | Where-Object { $_.Code -eq 0 }).Count -ne 1) {
+            throw 'Concurrent starts must create exactly one service.'
+        }
+        foreach ($outcome in $outcomes) {
+            if ($outcome.Code -ne 0 -and ($outcome.Code -ne 1 -or
+                ($outcome.Err -notmatch 'already running|Win32 error: 32'))) {
+                throw 'Unexpected concurrent-start failure.'
+            }
+        }
+    } finally {
+        foreach ($pending in $concurrent) {
+            try { if (!$pending.HasExited) { $pending.Kill(); $pending.WaitForExit() } } finally { $pending.Dispose() }
+        }
+    }
+    Write-Host 'PASS concurrent starts and exclusive state lock'
+    $external = $ownedChildren[$ownedChildren.Count - 1]
+    $external.Kill()
+    $external.WaitForExit()
+    [void](Invoke-Cli 'status' 0 'stopped')
+    [void](Invoke-Cli 'start' 0 'started (PID ')
+    [void](Invoke-Cli 'stop' 0 'stopped')
+
+    [IO.File]::WriteAllBytes($statePath, [byte[]]@(1, 2, 3))
+    [void](Invoke-Cli 'status' 1 'Win32 error: 13' $true)
+    [void](Invoke-Cli 'start' 1 'Win32 error: 13' $true)
+    [IO.File]::WriteAllBytes($statePath, [byte[]]@())
+
+    # A controlled unrelated image must never be stopped, even with a valid PID/time.
+    Copy-Item -LiteralPath $originalExe -Destination $otherExe
+    $otherInfo = New-Object Diagnostics.ProcessStartInfo
+    $otherInfo.FileName = $otherExe
+    $otherInfo.Arguments = '--yeet-test-service'
+    $otherInfo.UseShellExecute = $false
+    $otherInfo.CreateNoWindow = $true
+    $unrelated = [Diagnostics.Process]::Start($otherInfo)
+    [void]$unrelated.Handle
+    $ownedChildren.Add($unrelated)
+    Write-Identity $unrelated ($unrelated.StartTime.ToFileTimeUtc())
+    [void](Invoke-Cli 'stop' 1 'Win32 error: 13' $true)
+    if ($unrelated.HasExited) { throw 'Stopped an unrelated image.' }
+    Write-Identity $unrelated ($unrelated.StartTime.ToFileTimeUtc() + 1)
+    [void](Invoke-Cli 'stop' 0 'already stopped')
+    if ($unrelated.HasExited) { throw 'Stopped a process with mismatched creation time.' }
+    $unrelated.Kill()
+    $unrelated.WaitForExit()
+    Write-Host 'PASS malformed record, unrelated image and stale identity protection'
+
+    [void](Invoke-Cli 'unknown' 2 'Unknown command' $true)
+    [void](Invoke-Cli '""' 2 'Unknown command' $true)
+    foreach ($command in @('--help', '--version', 'start', 'stop', 'restart', 'status')) {
+        [void](Invoke-Cli "$command extra" 2 'Expected exactly one command' $true)
+    }
+
+    if ($CliOnly) { return }
 Add-Type @'
 using System;
 using System.Runtime.InteropServices;
@@ -117,7 +207,7 @@ try {
         if ($duplicate.ExitCode -ne 0) { throw 'Duplicate tray instance failed.' }
     } finally { $duplicate.Dispose() }
     Write-Output 'PASS single-instance enforcement'
-    Invoke-Cli 'status' 0 'No services are configured'
+    [void](Invoke-Cli 'status' 0 'stopped')
     $gui.Refresh()
     $cpuStart = $gui.TotalProcessorTime
     Start-Sleep -Seconds 3
@@ -133,4 +223,22 @@ try {
         if (!$gui.WaitForExit(2000)) { $gui.Kill() }
     }
     $gui.Dispose()
+}
+} catch {
+    Write-Host $_.ScriptStackTrace
+    throw
+} finally {
+    [Environment]::SetEnvironmentVariable('LOCALAPPDATA', $originalAppData, 'Process')
+    foreach ($child in $ownedChildren) {
+        try {
+            if (!$child.HasExited) { $child.Kill(); $child.WaitForExit() }
+        } finally { $child.Dispose() }
+    }
+    # Remove only the known test files; never recursively delete a computed path.
+    foreach ($file in @($statePath, $exePath, $otherExe)) {
+        if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file }
+    }
+    $stateDirectory = Join-Path $testDirectory 'Yeet'
+    if (Test-Path -LiteralPath $stateDirectory) { [IO.Directory]::Delete($stateDirectory) }
+    [IO.Directory]::Delete($testDirectory)
 }

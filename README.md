@@ -92,7 +92,7 @@ Through it, I am exploring native Windows development, application architecture,
 
 ## Status
 
-**Phase 2: dependency-free CLI and shared service backend.**
+**Phase 3: native process management for a test service.**
 
 Running `yeet` creates one hidden Win32 window and a notification-area icon.
 Right-click the icon for **Start Services**, **Stop Services**, **Restart Services**,
@@ -102,7 +102,8 @@ Exit Yeet removes the icon and closes the process; launching Yeet again while it
 is running exits successfully without creating another tray instance.
 
 The thread blocks in `GetMessageW` when idle. There are no timers, polling loops,
-worker threads, network requests, or services in this phase. The tray is restored
+worker threads, or network requests. The optional test child also blocks while idle.
+The tray is restored
 when Explorer broadcasts `TaskbarCreated`. Graceful Windows session shutdown is
 handled too. Forced termination cannot guarantee notification-icon cleanup.
 
@@ -136,14 +137,35 @@ an executable in the current directory when it is not on PATH.
 ## CLI behavior and exit codes
 
 Arguments select CLI mode before any tray window or instance mutex is created.
-`--help` (or `-h`), `--version`, and `status` succeed. `start`, `stop`, and `restart`
-call the shared backend and explicitly report that service management is not
-implemented. Unknown commands and extra arguments are rejected.
+`--help` (or `-h`) and `--version` print information. `start`, `stop`, `restart`,
+and `status` use the same `ServiceManager` as the tray menu. In Phase 3 they manage
+a harmless Yeet test child that waits without consuming CPU. It exists only to
+exercise the generic process backend; no Nginx, PHP, or database process is started.
+Unknown commands and extra arguments are rejected.
 
-* `0`: success (including placeholder status and an existing tray instance).
-* `1`: runtime failure or inability to write CLI output.
+* `0`: success (including stopping an already stopped child and an existing tray instance).
+* `1`: runtime/output failure, duplicate start, or another service command holding the state lock.
 * `2`: invalid arguments.
-* `3`: service operation not implemented yet.
+
+Windows API failures include the Win32 error number and system description.
+Starting an already running service returns `1` without replacing it. Restart
+stops the previous child before launching its replacement. Closing the tray or
+exiting a CLI command leaves the test service running; use `yeet stop` to stop it.
+
+Try the lifecycle in PowerShell from the project root. Piping to `Out-Host` makes
+PowerShell wait for each GUI-subsystem command to complete:
+
+```powershell
+.\build\Release\yeet.exe start | Out-Host
+.\build\Release\yeet.exe status | Out-Host
+.\build\Release\yeet.exe restart | Out-Host
+.\build\Release\yeet.exe stop | Out-Host
+.\build\Release\yeet.exe stop | Out-Host
+```
+
+The first start reports a PID, status reports that PID as running, restart reports
+a new PID, and the second stop reports already stopped. With no arguments, Yeet
+continues to launch the notification-area UI.
 
 Normal output goes to stdout; errors go to stderr. Console text uses Unicode;
 redirected output uses UTF-8. This is a Windows GUI-subsystem executable to avoid
@@ -160,10 +182,19 @@ $p.ExitCode
 
 ## Validation
 
-CTest exercises all CLI commands, exact exit codes, stdout/stderr routing,
-invalid and extra arguments, and executable paths containing spaces and Unicode.
-The CLI checks run without a desktop or Explorer; PowerShell is used only by the
-test harness, not by Yeet. Configure with `-DBUILD_TESTING=OFF` to build only Yeet.
+CTest exercises the entire CLI lifecycle, exact exit codes, stdout/stderr routing,
+invalid and extra arguments, simultaneous starts, state-file locking, malformed
+records, stale creation times, and rejection of an unrelated executable. The
+native process tests cover missing executables, early exit (including code 259),
+external termination, repeated start/stop, move semantics, working directories,
+quoted arguments and shell metacharacters, paths containing spaces and Unicode,
+and unchanged process/thread handle counts across 40 start/stop cycles.
+The CLI checks run without a desktop or Explorer and use isolated temporary
+LocalAppData state. They never stop the user's normal test service. Cleanup retains
+handles to test-created children, so a failed check can terminate only those children.
+PowerShell is used only by the test harness, not by Yeet. Configure with
+`-DBUILD_TESTING=OFF` to build only Yeet; `process_tests.exe` is a test helper, not
+a required runtime dependency.
 For additional hidden-window, single-instance, and clean-exit checks
 on an interactive Windows desktop with Explorer running:
 
@@ -172,8 +203,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tests\Smoke.ps1 -Exe build\R
 ```
 
 Close any existing Yeet tray instance first. The script only closes the instance
-it starts. Manually check the tray's right-click menu, all four placeholder
-dialogs, dismissal by clicking outside the menu, and **Exit Yeet**. To check real
+it starts. Manually check the tray's right-click menu, the Start/Status/Restart/Stop
+dialogs, dismissal by clicking outside the menu, and **Exit Yeet**. Run `yeet stop`
+after manual testing to stop the test service. To check real
 Explorer recovery, restart Windows Explorer in Task Manager while Yeet is running
 and confirm that the icon reappears and the menu still works.
 
@@ -181,16 +213,40 @@ and confirm that the icon reappears and the menu still works.
 
 * `src/main.cpp`: Windows entry point and GUI/CLI selection.
 * `src/core/Win32.h`: small move-only resource owners and Win32 error formatting.
-* `src/core/ServiceManager.*`: common placeholder operations used by CLI and UI.
+* `src/core/ServiceManager.*`: shared test-service commands and process identity bookkeeping.
+* `src/core/Process.*`: move-only native process abstraction.
+* `src/core/TestService.*`: harmless private child mode within the same executable.
 * `src/cli/Cli.*`: argument parsing and console/redirected output.
 * `src/ui/Tray.*`: hidden window, message loop, tray lifetime, and native menu.
 
-Phase 2 does not launch, inspect, or stop processes. There is no IPC, configuration
-parser, Nginx integration, installer, or automatic PATH modification. CLI status
-describes the placeholder backend; it does not query the tray process. Both entry
-paths can later use a real service manager, with IPC added when persistent process
-ownership is implemented. The 1–3 MB private-memory goal is a design target,
-not a guaranteed or artificially forced working-set limit.
+`src/core/Process.*` is the generic, move-only process owner. It starts a child with
+`CreateProcessW`, closes the initial thread handle immediately, retains only the
+process handle, and checks state only when asked. It uses the process object's
+signaled state, so a completed child returning exit code 259 is correctly stopped.
+`stop` requests forced termination and waits up to five seconds. If the wait fails
+or times out, it retains the handle/PID for a later retry. Destruction and `reset`
+close handles without killing children; move operations clear the source PID.
+Callers should supply an absolute executable path and correctly quoted, raw Windows
+arguments. No shell is involved, so shell metacharacters are passed as ordinary text.
+
+`ServiceManager` persists the test child PID and creation time in
+`%LOCALAPPDATA%\Yeet\test-service.state`. Every command opens that file exclusively,
+holding it through the whole operation (including stop + start for restart).
+Contention returns an understandable error immediately; retry after the other
+command finishes. A later invocation opens the recorded PID and verifies its
+creation time and executable path before any termination. Reused PIDs are safely
+discarded; malformed state or a different executable is rejected. An empty state
+file means stopped. State I/O errors are reported instead of silently losing identity.
+
+Phase 4 intentionally retains responsibility for service-specific graceful
+shutdown, real runtimes, process-tree supervision, and crash recovery. The generic
+fallback stops only the tracked process, not descendants. The state file is local
+bookkeeping rather than a security boundary against its owning user. If Yeet is
+forcibly terminated between launching a child and saving its identity, the child
+can be left untracked; this phase has no resident supervisor. Stop the service
+before moving the executable or deleting its state. No Nginx/PHP/MySQL integration,
+JSON configuration, IPC broker, domain/HTTPS management, installer, or PATH changes
+are included. The 1–3 MB private-memory goal is a design target, not a forced limit.
 
 ## License
 

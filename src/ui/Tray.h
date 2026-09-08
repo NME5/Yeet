@@ -8,7 +8,7 @@ namespace yeet {
 
 class Tray {
 public:
-    Tray(HINSTANCE instance, const ServiceManager& services) noexcept;
+    Tray(HINSTANCE instance, ServiceManager& services) noexcept;
     ~Tray();
     Tray(const Tray&) = delete;
     Tray& operator=(const Tray&) = delete;
@@ -22,7 +22,7 @@ private:
     void showResult(HWND window, ServiceResult result) const;
 
     HINSTANCE instance_;
-    const ServiceManager& services_;
+    ServiceManager& services_;
     UniqueHandle instanceMutex_;
     HWND window_ = nullptr;
     ATOM windowClass_ = 0;

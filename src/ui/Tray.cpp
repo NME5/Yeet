@@ -18,7 +18,7 @@ void reportError(HWND window, const wchar_t* operation, DWORD code) {
 }
 } // namespace
 
-Tray::Tray(HINSTANCE instance, const ServiceManager& services) noexcept
+Tray::Tray(HINSTANCE instance, ServiceManager& services) noexcept
     : instance_(instance), services_(services) {}
 
 Tray::~Tray() {

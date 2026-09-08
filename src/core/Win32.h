@@ -7,10 +7,10 @@
 namespace yeet {
 
 // Only owned resources go here. Shared system icons must not be destroyed.
-template<typename T, auto Close>
+template<typename T, auto Close, bool RejectInvalidHandle = false>
 class UniqueResource {
 public:
-    explicit UniqueResource(T value = nullptr) noexcept : value_(value) {}
+    explicit UniqueResource(T value = nullptr) noexcept : value_(normalize(value)) {}
     ~UniqueResource() { reset(); }
     UniqueResource(const UniqueResource&) = delete;
     UniqueResource& operator=(const UniqueResource&) = delete;
@@ -23,15 +23,23 @@ public:
     T get() const noexcept { return value_; }
     explicit operator bool() const noexcept { return value_ != nullptr; }
     void reset(T value = nullptr) noexcept {
+        value = normalize(value);
+        if (value_ == value) return;
         if (value_) Close(value_);
         value_ = value;
     }
 private:
+    static T normalize(T value) noexcept {
+        if constexpr (RejectInvalidHandle) {
+            if (value == INVALID_HANDLE_VALUE) return nullptr;
+        }
+        return value;
+    }
     T value_;
 };
 
-// Used with APIs returning NULL on failure, not INVALID_HANDLE_VALUE.
-using UniqueHandle = UniqueResource<HANDLE, CloseHandle>;
+// Kernel APIs use either NULL or INVALID_HANDLE_VALUE to report failure.
+using UniqueHandle = UniqueResource<HANDLE, CloseHandle, true>;
 using UniqueMenu = UniqueResource<HMENU, DestroyMenu>;
 using UniqueLocal = UniqueResource<HLOCAL, LocalFree>;
 

@@ -4,6 +4,6 @@
 
 namespace yeet {
 class ServiceManager;
-int runCli(int argc, wchar_t* const* argv, const ServiceManager& services);
+int runCli(int argc, wchar_t* const* argv, ServiceManager& services);
 bool writeCli(std::wstring_view message, bool error = false);
 } // namespace yeet
