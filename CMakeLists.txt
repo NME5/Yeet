@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(Yeet VERSION 0.4.0 LANGUAGES CXX)
+project(Yeet VERSION 0.5.0 LANGUAGES CXX)
 
 if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR "Yeet requires MSVC targeting x64 Windows.")
@@ -9,6 +9,7 @@ add_executable(yeet WIN32
     src/main.cpp
     src/cli/Cli.cpp
     src/core/Process.cpp
+    src/core/Config.cpp
     src/core/NginxService.cpp
     src/core/ServiceManager.cpp
     src/ui/Tray.cpp

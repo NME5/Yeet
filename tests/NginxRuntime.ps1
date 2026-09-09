@@ -13,7 +13,7 @@ $sourceNginx = (Resolve-Path -LiteralPath $sourceNginx).Path
 $outputDirectory = [IO.Path]::GetDirectoryName($sourceExe)
 $testName = 'Nginx runtime ' + [guid]::NewGuid()
 $testRoot = Join-Path $outputDirectory $testName
-$runtime = Join-Path $testRoot 'bin\nginx'
+$runtime = Join-Path $testRoot 'configured nginx'
 $exePath = Join-Path $testRoot 'yeet.exe'
 $configPath = Join-Path $runtime 'conf\nginx.conf'
 $nginxExe = Join-Path $runtime 'nginx.exe'
@@ -52,7 +52,9 @@ function Invoke-Yeet([string]$Arguments, [int]$Code, [string]$Text) {
 try {
     New-Item -ItemType Directory -Path (Join-Path $runtime 'conf') -Force | Out-Null
     New-Item -ItemType Directory -Path (Join-Path $runtime 'logs') | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $runtime 'temp') | Out-Null
     Copy-Item -LiteralPath $sourceExe -Destination $exePath
+    [IO.File]::WriteAllText((Join-Path $testRoot 'yeet.json'), '{"services":[{"name":"nginx","executable":"configured nginx/nginx.exe","workingDirectory":"configured nginx","arguments":""}]}')
     Copy-Item -LiteralPath $sourceNginx -Destination $nginxExe
     # Stock Windows distributions are standalone; retain any adjacent runtime DLLs.
     Get-ChildItem -LiteralPath ([IO.Path]::GetDirectoryName($sourceNginx)) -Filter '*.dll' -File |
@@ -82,6 +84,10 @@ try {
     [void](Invoke-Yeet 'status nginx' 0 'stopped')
     [void](Invoke-Yeet 'stop' 0 'already stopped')
 
+    # Exercise absolute paths and the supported argument using the same runtime.
+    $absoluteConfig = @{services=@(@{name='nginx';executable=$nginxExe;workingDirectory=$runtime;arguments='-q'})} | ConvertTo-Json -Depth 4
+    [IO.File]::WriteAllText((Join-Path $testRoot 'yeet.json'), $absoluteConfig)
+
     [IO.File]::WriteAllText($configPath, 'invalid_nginx_directive;')
     [void](Invoke-Yeet 'start' 1 ' -t failed')
     [void](Invoke-Yeet 'status' 0 'stopped')
@@ -89,7 +95,10 @@ try {
     $listener = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, $port)
     $listener.Server.ExclusiveAddressUse = $true
     $listener.Start()
-    [void](Invoke-Yeet 'start nginx' 1 'exited during startup')
+    $portFailure = Invoke-Yeet 'start nginx' 1 'Check '
+    if ($portFailure -notmatch 'nginx -t failed|exited during startup') { throw 'Unexpected port conflict result.' }
+    $errorLog = Get-Content -LiteralPath (Join-Path $runtime 'logs\yeet-nginx-error.log') -Raw
+    if ($errorLog -notmatch 'bind\(\).*failed') { throw 'Missing bind-failure diagnostic.' }
     [void](Invoke-Yeet 'status' 0 'stopped')
     $listener.Stop()
     $listener = $null

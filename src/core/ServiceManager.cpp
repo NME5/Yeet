@@ -13,26 +13,14 @@ struct StateRecord {
 };
 static_assert(sizeof(StateRecord) == 16);
 
-std::wstring modulePath() {
-    std::wstring path(32768, L'\0');
-    const DWORD length = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
-    if (length == 0 || length >= path.size()) return {};
-    path.resize(length);
-    return path;
-}
-
 ServiceResult failure(const std::wstring& action, DWORD error) {
     return {1, std::wstring(action) + L"\n" + win32Error(error)};
 }
 
 } // namespace
 
-ServiceManager::ServiceManager()
-    : nginx_([] {
-        const auto module = modulePath();
-        if (module.empty()) return std::wstring{};
-        return module.substr(0, module.find_last_of(L'\\')) + L"\\bin\\nginx";
-    }()), stateFilePath_(nginx_.statePath()) {}
+ServiceManager::ServiceManager(const AppConfig& config)
+    : nginx_(config.services.at(0)), stateFilePath_(nginx_.statePath()) {}
 
 UniqueHandle ServiceManager::acquireState(DWORD& error) const {
     if (nginx_.directory().empty()) {
@@ -165,7 +153,7 @@ ServiceResult ServiceManager::execute(Operation operation) {
             if (operation == Operation::Stop) return {0, L"nginx is already stopped (not installed)."};
         }
         return failure(L"Nginx directory is unavailable: " + nginx_.directory() +
-            L"\nPlace a complete Windows distribution in bin\\nginx beside yeet.exe.", error);
+            L"\nCheck workingDirectory in yeet.json.", error);
     }
     DWORD error = 0;
     auto state = acquireState(error);
@@ -197,7 +185,7 @@ ServiceResult ServiceManager::execute(Operation operation) {
     }
     stopRequested_ = false;
     if (!nginx_.prepareStart(message)) return {1, std::move(message)};
-    if (!master_.start(nginx_.executable(), NginxService::arguments(), nginx_.directory(), error))
+    if (!master_.start(nginx_.executable(), nginx_.arguments(), nginx_.directory(), error))
         return failure(L"Failed to start Nginx: " + nginx_.executable(), error);
     expectedCreationTime_ = master_.creationTime(error);
     if (error != ERROR_SUCCESS || !saveService(state.get(), error)) {

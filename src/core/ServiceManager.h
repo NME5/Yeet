@@ -15,7 +15,7 @@ struct ServiceResult {
 // independent commands safely reopen the Nginx master without a resident broker.
 class ServiceManager {
 public:
-    ServiceManager();
+    explicit ServiceManager(const AppConfig& config);
     ServiceResult startAll();
     ServiceResult stopAll();
     ServiceResult restartAll();

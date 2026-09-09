@@ -69,7 +69,7 @@ bool writeCli(std::wstring_view message, bool error) {
     return true;
 }
 
-int runCli(int argc, wchar_t* const* argv, ServiceManager& services) {
+int runCli(int argc, wchar_t* const* argv, ServiceManager* services) {
     ServiceResult result{2, L"Expected a command and optional service name. Use yeet --help for usage."};
     if (argc == 2 || argc == 3) {
         result = {2, L"Unknown command. Use yeet --help for usage."};
@@ -92,10 +92,10 @@ int runCli(int argc, wchar_t* const* argv, ServiceManager& services) {
                 L"  --version     Show version\n\n"
                 L"Exit codes: 0 success, 1 runtime/output failure, 2 invalid arguments."};
         } else if (command == L"--version") result = {0, L"Yeet " YEET_VERSION};
-        else if (command == L"start") result = services.startAll();
-        else if (command == L"stop") result = services.stopAll();
-        else if (command == L"restart") result = services.restartAll();
-        else if (command == L"status") result = services.status();
+        else if (services && command == L"start") result = services->startAll();
+        else if (services && command == L"stop") result = services->stopAll();
+        else if (services && command == L"restart") result = services->restartAll();
+        else if (services && command == L"status") result = services->status();
     }
     if (!writeCli(result.message, result.exitCode != 0)) return 1;
     return result.exitCode;

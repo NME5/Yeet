@@ -1,17 +1,18 @@
 #pragma once
 
 #include "Process.h"
+#include "Config.h"
 
 namespace yeet {
 
 // Service-specific policy stays here; Process only knows about Windows processes.
 class NginxService {
 public:
-    explicit NginxService(std::wstring directory);
+    explicit NginxService(const ServiceConfig& config);
     const std::wstring& directory() const noexcept { return directory_; }
     const std::wstring& executable() const noexcept { return executable_; }
     std::wstring statePath() const { return directory_ + L"\\logs\\yeet-nginx.state"; }
-    static const wchar_t* arguments() noexcept;
+    std::wstring arguments() const;
     bool prepareStart(std::wstring& message) const;
     bool verifyStarted(Process& master, std::wstring& message) const;
     bool stop(Process& master, std::wstring& message) const;
@@ -25,6 +26,7 @@ private:
     std::wstring directory_;
     std::wstring executable_;
     std::wstring pidPath_;
+    std::wstring extraArguments_;
 };
 
 } // namespace yeet

@@ -17,10 +17,20 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
             return 1;
         }
         cliMode = argc > 1;
-        yeet::ServiceManager services;
-        if (cliMode) return yeet::runCli(argc, argv, services);
+        if (cliMode) {
+            const std::wstring_view command(argv[1]);
+            if (command != L"start" && command != L"stop" && command != L"restart" && command != L"status")
+                return yeet::runCli(argc, argv, nullptr);
+        }
+        const auto config = yeet::ConfigLoader::load(yeet::ConfigLoader::defaultPath());
+        yeet::ServiceManager services(config);
+        if (cliMode) return yeet::runCli(argc, argv, &services);
         yeet::Tray tray(instance, services);
         return tray.run();
+    } catch (const yeet::ConfigError& error) {
+        if (cliMode) yeet::writeCli(error.message, true);
+        else MessageBoxW(nullptr, error.message.c_str(), L"Yeet: configuration error", MB_OK | MB_ICONERROR);
+        return 1;
     } catch (...) {
         constexpr auto message = L"Yeet encountered an unexpected error and could not continue.";
         if (cliMode) {

@@ -13,15 +13,15 @@ std::wstring failure(const std::wstring& operation, DWORD error) {
 }
 }
 
-NginxService::NginxService(std::wstring directory)
-    : directory_(std::move(directory)), executable_(directory_ + L"\\nginx.exe"),
-      pidPath_(directory_ + L"\\logs\\yeet-nginx.pid") {}
+NginxService::NginxService(const ServiceConfig& config)
+    : directory_(config.workingDirectory), executable_(config.executable),
+      pidPath_(directory_ + L"\\logs\\yeet-nginx.pid"), extraArguments_(config.arguments) {}
 
-const wchar_t* NginxService::arguments() noexcept {
+std::wstring NginxService::arguments() const {
     // Relative paths are resolved from our explicit working directory. A global
     // pid directive isolates Yeet from stock/manual logs/nginx.pid instances.
     // A conflicting pid directive in the config is rejected by nginx -t.
-    return L"-p ./ -c conf/nginx.conf -e logs/yeet-nginx-error.log -g \"pid logs/yeet-nginx.pid;\"";
+    return L"-p ./ -c conf/nginx.conf -e logs/yeet-nginx-error.log -g \"pid logs/yeet-nginx.pid;\" " + extraArguments_;
 }
 
 std::wstring NginxService::diagnostic(const std::wstring& message) const {
@@ -89,7 +89,7 @@ bool NginxService::prepareStart(std::wstring& message) const {
     if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY)) {
         const DWORD error = attributes == INVALID_FILE_ATTRIBUTES ? GetLastError() : ERROR_BAD_EXE_FORMAT;
         message = failure(L"Nginx is missing or invalid: " + executable_ +
-            L"\nPlace a complete Windows Nginx distribution in bin\\nginx beside yeet.exe.", error);
+            L"\nCheck executable and workingDirectory in yeet.json.", error);
         return false;
     }
     DWORD pid = 0, error = 0;

@@ -1,6 +1,6 @@
 param(
     [Parameter(Mandatory = $true)][string]$Exe,
-    [string]$ExpectedVersion = '0.4.0',
+    [string]$ExpectedVersion = '0.5.0',
     [switch]$CliOnly
 )
 $ErrorActionPreference = 'Stop'
@@ -13,6 +13,8 @@ $logs = Join-Path $runtime 'logs'
 $statePath = Join-Path $logs 'yeet-nginx.state'
 $pidPath = Join-Path $logs 'yeet-nginx.pid'
 $nginxExe = Join-Path $runtime 'nginx.exe'
+$configPath = Join-Path $testDirectory 'yeet.json'
+$validConfig = '{"services":[{"name":"nginx","executable":"bin/nginx/nginx.exe","workingDirectory":"bin/nginx","arguments":""}]}'
 
 function Invoke-Cli([string]$Command, [int]$ExpectedCode, [string]$ExpectedText, [bool]$ErrorOutput = $false) {
     $info = New-Object Diagnostics.ProcessStartInfo
@@ -46,6 +48,43 @@ try {
     [void](Invoke-Cli '--help' 0 'command [nginx]')
     [void](Invoke-Cli '-h' 0 'Usage: yeet')
     [void](Invoke-Cli '--version' 0 "Yeet $ExpectedVersion")
+    [void](Invoke-Cli 'status' 1 'Configuration file not found or unreadable' $true)
+    $badConfigs = @(
+        @('{', 'line'),
+        @('{}', 'Expected'),
+        @('{"services":true}', "Expected '['"),
+        @('{"services":[]}', 'at least one'),
+        @('{"services":[{"executable":"x","workingDirectory":"x"}]}', 'name'),
+        @('{"services":[{"name":"nginx","workingDirectory":"x"}]}', 'executable'),
+        @('{"services":[{"name":"","executable":"x","workingDirectory":"x"}]}', 'must not be empty'),
+        @('{"services":[{"name":1}]}', 'Expected'),
+        @('{"services":[{"name":"nginx","name":"nginx"}]}', 'Duplicate field'),
+        @('{"services":[{"name":"nginx","executable":"x","workingDirectory":"x"},{"name":"nginx","executable":"x","workingDirectory":"x"}]}', 'Duplicate service name'),
+        @('{"services":[{"name":"php","executable":"x","workingDirectory":"x"}]}', 'Unsupported service'),
+        @('{"services":[{"name":"nginx","executable":"\uD800","workingDirectory":"x"}]}', 'surrogate'),
+        @('{"services":[{"name":"nginx","executable":"\u0000","workingDirectory":"x"}]}', 'NUL'),
+        @('{"services":[{"name":"nginx","executable":"\z","workingDirectory":"x"}]}', 'escape'),
+        @('{"services":[{"name":"nginx","executable":"C:x","workingDirectory":"x"}]}', 'Drive-relative'),
+        @('{"services":[{"name":"nginx","executable":"x","workingDirectory":"x","arguments":"-s quit"}]}', 'arguments'),
+        @($validConfig + 'x', 'trailing'),
+        @($validConfig.Replace('"name"', '"unknown"'), 'Unknown service field')
+    )
+    foreach ($case in $badConfigs) {
+        [IO.File]::WriteAllText($configPath, $case[0])
+        [void](Invoke-Cli 'status nginx' 1 $case[1] $true)
+    }
+    [IO.File]::WriteAllBytes($configPath, [byte[]]@(0xFF,0xFE))
+    [void](Invoke-Cli 'status' 1 'UTF-8' $true)
+    [IO.File]::WriteAllText($configPath, (' ' * (1024 * 1024 + 1)))
+    [void](Invoke-Cli 'status' 1 '1 MiB' $true)
+    $absolute = @{services=@(@{name='nginx';executable=$nginxExe;workingDirectory=$runtime;arguments='-q'})} | ConvertTo-Json -Depth 4
+    [IO.File]::WriteAllText($configPath, $absolute)
+    [void](Invoke-Cli 'start' 1 $runtime $true)
+    # UTF-8 BOM, escaped keys, and paths differing from the default installation.
+    $customConfig = $validConfig.Replace('bin/nginx', 'custom runtime').Replace('"name"', '"na\u006de"')
+    [IO.File]::WriteAllText($configPath, $customConfig, (New-Object Text.UTF8Encoding($true)))
+    [void](Invoke-Cli 'start' 1 (Join-Path $testDirectory 'custom runtime') $true)
+    [IO.File]::WriteAllText($configPath, $validConfig)
     foreach ($suffix in @('', ' nginx')) {
         [void](Invoke-Cli "status$suffix" 0 'nginx  stopped (not installed')
         [void](Invoke-Cli "stop$suffix" 0 'already stopped')
@@ -159,12 +198,32 @@ try {
     }
     $gui.Dispose()
 }
+# Invalid config must show a native error and exit after dismissal.
+[IO.File]::WriteAllText($configPath, '{')
+$invalidGui = [Diagnostics.Process]::Start($guiInfo)
+try {
+    $deadline = [DateTime]::UtcNow.AddSeconds(5)
+    do {
+        Start-Sleep -Milliseconds 50
+        $dialog = [YeetSmokeNative]::FindWindow('#32770', 'Yeet: configuration error')
+    } while ($dialog -eq [IntPtr]::Zero -and [DateTime]::UtcNow -lt $deadline)
+    [uint32]$dialogOwner = 0
+    [void][YeetSmokeNative]::GetWindowThreadProcessId($dialog, [ref]$dialogOwner)
+    if ($dialog -eq [IntPtr]::Zero -or $dialogOwner -ne $invalidGui.Id) { throw 'Owned configuration error dialog not shown.' }
+    while (![YeetSmokeNative]::IsWindowVisible($dialog) -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 50 }
+    [void][YeetSmokeNative]::PostMessage($dialog, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
+    if (!$invalidGui.WaitForExit(5000) -or $invalidGui.ExitCode -ne 1) { throw 'Invalid-config tray did not exit cleanly.' }
+    Write-Host 'PASS invalid configuration native dialog and clean failure exit'
+} finally {
+    if (!$invalidGui.HasExited) { $invalidGui.Kill() }
+    $invalidGui.Dispose()
+}
 } catch {
     Write-Host $_.ScriptStackTrace
     throw
 } finally {
     # Exact test artifacts only; no recursive computed-path deletion.
-    foreach ($file in @($statePath, $pidPath, $nginxExe, $exePath)) {
+    foreach ($file in @($statePath, $pidPath, $nginxExe, $exePath, $configPath)) {
         if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file }
     }
     foreach ($directory in @($logs, $runtime, (Join-Path $testDirectory 'bin'), $testDirectory)) {

@@ -92,7 +92,8 @@ Through it, I am exploring native Windows development, application architecture,
 
 ## Status
 
-**Phase 4: Nginx integration.** Both the tray and CLI call the same service backend.
+**Phase 5: configuration system.** Both the tray and CLI load the same `yeet.json`
+and call the same service backend.
 Running `yeet` without arguments launches the notification-area UI; right-click
 its icon for Start, Stop, Restart, Status, and Exit. Windows may put the icon in
 the overflow area. Exiting the tray leaves Nginx running; use `yeet stop` to stop it.
@@ -106,6 +107,7 @@ and CMake 3.24+. From a Developer PowerShell in this repository:
 ```powershell
 cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
 cmake --build build --config Release
+Copy-Item yeet.json build\Release\yeet.json
 ctest --test-dir build -C Release --output-on-failure
 .\build\Release\yeet.exe --help | Out-Host
 .\build\Release\yeet.exe
@@ -120,6 +122,7 @@ distribution (1.19.5 or newer, for the `-e` option) beside the executable:
 ```text
 build/Release/
 ├── yeet.exe
+├── yeet.json
 └── bin/nginx/
     ├── nginx.exe
     ├── conf/nginx.conf
@@ -127,8 +130,8 @@ build/Release/
     └── ...other distribution files...
 ```
 
-Use a writable directory; administrator privileges are not required. The runtime
-path is derived from `GetModuleFileNameW`, never the caller's current directory.
+Use a writable directory; administrator privileges are not required. The default
+configuration path is derived from `GetModuleFileNameW`, never the caller's current directory.
 Moving the application requires moving its runtime with it, after stopping Nginx.
 
 Keep your own configuration, or manually copy
@@ -163,7 +166,54 @@ $p.ExitCode
 In cmd.exe use `start /wait "" yeet.exe status`. You can add the executable's
 directory to PATH yourself; Yeet does not change PATH.
 
-## Service behavior
+## Configuration
+
+Copy the repository's [yeet.json](yeet.json) beside your built executable once.
+Subsequent builds do not overwrite it. A missing or unreadable config produces an
+error; Yeet never generates one at runtime. Help and version work without a config.
+The CLI returns 1 for configuration failures; tray startup shows a native error
+dialog and exits after dismissal.
+
+```json
+{
+  "services": [
+    {
+      "name": "nginx",
+      "executable": "bin/nginx/nginx.exe",
+      "workingDirectory": "bin/nginx",
+      "arguments": ""
+    }
+  ]
+}
+```
+
+`name`, `executable`, and `workingDirectory` are required nonempty strings.
+`arguments` is optional and defaults to empty. Names must be unique. Only the
+`nginx` service is supported in this phase; other names are rejected, not ignored.
+The Nginx backend reserves lifecycle, prefix, configuration, and PID options;
+`arguments` currently accepts only an empty string or `-q` (quiet config checks).
+This prevents configured control options from targeting another instance.
+
+`ConfigLoader` centrally resolves relative executable and working-directory paths
+against the directory containing `yeet.json` (the executable directory in normal
+use), using `std::filesystem::path`. Fully absolute drive and UNC paths are also
+accepted. Ambiguous drive-relative paths such as `C:nginx.exe` and root-relative
+paths such as `\nginx.exe` are rejected. Paths are JSON strings: use forward
+slashes or escape backslashes. Executable existence is checked at start, so status
+and an already-stopped stop remain useful before Nginx is installed.
+
+An internal, schema-directed JSON parser adds no dependencies. It accepts UTF-8
+with an optional BOM, JSON escapes and Unicode surrogate pairs. It rejects wrong
+types, unknown or repeated fields, trailing content/commas, malformed encoding,
+unpaired surrogates, NUL values, and files exceeding 1 MiB. Parse errors include
+line and column. Its fixed schema needs no recursive JSON traversal.
+
+Configuration contains data only, never process handles. It is read once per CLI
+command or tray startup, with no watchers or automatic reload. Stop the service
+before changing its paths; restart the tray after editing the config. Changing
+paths while Nginx runs can leave its old runtime outside the active configuration.
+
+## Nginx lifecycle
 
 Startup runs `nginx -t` first (five-second timeout), removes only the empty PID
 artifact that this check can create, launches the master with CreateProcessW,
@@ -209,6 +259,8 @@ CTest includes:
   streams, missing/invalid executables, state locking, malformed state, and
   reserved PID protection. It uses an isolated directory with spaces and Unicode
   and deliberately launches from a different working directory.
+  It also checks missing/malformed configuration, required fields and types,
+  duplicate names, UTF-8 and escapes, file-size limits, and configured paths.
 * `process_lifecycle`: native launch/wait/termination, early exits including
   exit code 259, move semantics, quoting, working directories, and handle counts
   across 40 start/stop cycles.
@@ -218,9 +270,10 @@ CTest includes:
   the binary is absent.** It downloads nothing and preserves files on failure
   for recovery and diagnosis.
 
-The repository currently contains no Nginx binary. Real server startup, HTTP,
-configuration rejection, port conflicts, and graceful master/worker shutdown
-therefore require a local runtime before they can be validated.
+No Nginx binary is tracked or downloaded by Yeet. The Phase 5 verification used
+an existing local Windows Nginx binary and passed startup, HTTP, status, duplicate
+start, restart, graceful stop, invalid-config and occupied-port checks. On this
+build, an exclusively occupied port is rejected by `nginx -t` itself.
 PowerShell is used only by tests. `-DBUILD_TESTING=OFF` builds only Yeet.
 
 For additional hidden-window, single-instance, icon cleanup, and idle checks
@@ -243,6 +296,8 @@ restart recovery can be checked manually by restarting Explorer in Task Manager.
 * `src/core/Process.*`: generic move-only native process abstraction and bounded
   waits; no Nginx-specific knowledge.
 * `src/core/Win32.h`: RAII handles and Windows error formatting.
+* `src/core/Config.*`: plain config models, strict parser, validation and path resolution.
+* `yeet.json`: example application configuration, copied manually beside the executable.
 * `src/cli/Cli.*`: dependency-free argument parsing and output.
 * `src/ui/Tray.*` and `src/main.cpp`: existing native UI and mode selection.
 * `resources/nginx.conf.example`: optional minimal development configuration.
@@ -255,7 +310,7 @@ atomicity between launching a child and saving its identity. A crash or storage
 failure in that interval can require manual recovery. Tray commands run
 synchronously and can block the UI for their bounded startup/shutdown waits.
 Future phases can add stronger recovery and readiness checks. PHP, MySQL,
-runtime switching, JSON configuration, domains, hosts edits, HTTPS, installers,
+runtime switching, domains, hosts edits, HTTPS, installers,
 IPC, and automatic downloads remain outside this phase.
 
 ## License

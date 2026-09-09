@@ -1,0 +1,10 @@
+{
+  "services": [
+    {
+      "name": "nginx",
+      "executable": "bin/nginx/nginx.exe",
+      "workingDirectory": "bin/nginx",
+      "arguments": ""
+    }
+  ]
+}
