@@ -78,24 +78,23 @@ int runCli(int argc, wchar_t* const* argv, ServiceManager* services) {
             command == L"restart" || command == L"status";
         if (argc == 3 && !serviceCommand) {
             result = {2, L"This command does not accept a service name. Use yeet --help for usage."};
-        } else if (argc == 3 && std::wstring_view(argv[2]) != L"nginx") {
-            result = {2, L"Unknown service: " + std::wstring(argv[2]) + L". Available service: nginx."};
         } else if (command == L"--help" || command == L"-h") {
             result = {0,
-                L"Usage: yeet [command [nginx]]\n\n"
+                L"Usage: yeet [command [nginx|php]]\n\n"
                 L"  (no command)  Launch the notification-area application\n"
-                L"  start         Validate config and start Nginx\n"
-                L"  stop          Gracefully stop Nginx\n"
-                L"  restart       Stop and start Nginx\n"
-                L"  status        Show the Nginx master state and PID\n"
+                L"  start         Start PHP, then Nginx\n"
+                L"  stop          Stop Nginx, then PHP\n"
+                L"  restart       Stop the stack, then start it\n"
+                L"  status        Show each configured service and PID\n"
                 L"  --help, -h    Show this help\n"
                 L"  --version     Show version\n\n"
                 L"Exit codes: 0 success, 1 runtime/output failure, 2 invalid arguments."};
         } else if (command == L"--version") result = {0, L"Yeet " YEET_VERSION};
-        else if (services && command == L"start") result = services->startAll();
-        else if (services && command == L"stop") result = services->stopAll();
-        else if (services && command == L"restart") result = services->restartAll();
-        else if (services && command == L"status") result = services->status();
+        else if (services && serviceCommand) {
+            const auto operation = command == L"start" ? Operation::Start : command == L"stop" ? Operation::Stop :
+                command == L"restart" ? Operation::Restart : Operation::Status;
+            result = services->command(operation, argc == 3 ? std::wstring_view(argv[2]) : std::wstring_view{});
+        }
     }
     if (!writeCli(result.message, result.exitCode != 0)) return 1;
     return result.exitCode;

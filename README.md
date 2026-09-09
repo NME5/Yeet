@@ -92,11 +92,11 @@ Through it, I am exploring native Windows development, application architecture,
 
 ## Status
 
-**Phase 5: configuration system.** Both the tray and CLI load the same `yeet.json`
+**Phase 6: PHP integration.** Both the tray and CLI load the same `yeet.json`
 and call the same service backend.
 Running `yeet` without arguments launches the notification-area UI; right-click
 its icon for Start, Stop, Restart, Status, and Exit. Windows may put the icon in
-the overflow area. Exiting the tray leaves Nginx running; use `yeet stop` to stop it.
+the overflow area. Exiting the tray leaves services running; use `yeet stop` to stop them.
 Yeet blocks in its Win32 message loop when idle, with no monitoring threads or timers.
 
 ## Build and try it (Windows x64)
@@ -136,7 +136,7 @@ Moving the application requires moving its runtime with it, after stopping Nginx
 
 Keep your own configuration, or manually copy
 [resources/nginx.conf.example](resources/nginx.conf.example) to the runtime's
-`conf/nginx.conf` for a minimal response at http://127.0.0.1:8080/.
+`conf/nginx.conf` for the PHP development site at http://127.0.0.1:8080/.
 Yeet never overwrites your config. Remove/comment any active `pid` directive:
 Yeet supplies its own reserved `logs/yeet-nginx.pid` through `-g`.
 The example already follows this convention.
@@ -148,7 +148,7 @@ The example already follows this convention.
 .\build\Release\yeet.exe stop nginx | Out-Host
 ```
 
-The optional `nginx` suffix is accepted for all four service commands.
+The optional `nginx` or `php` suffix is accepted for all four service commands.
 `--help` / `-h` and `--version` are also supported. Unknown commands/services
 return exit code 2; runtime failures and duplicate starts return 1; success and
 stopping an already stopped service return 0. Missing Nginx produces a setup
@@ -182,16 +182,24 @@ dialog and exits after dismissal.
       "executable": "bin/nginx/nginx.exe",
       "workingDirectory": "bin/nginx",
       "arguments": ""
+    },
+    {
+      "name": "php",
+      "executable": "bin/php/php-cgi.exe",
+      "workingDirectory": "bin/php",
+      "arguments": "-b 127.0.0.1:9000"
     }
   ]
 }
 ```
 
 `name`, `executable`, and `workingDirectory` are required nonempty strings.
-`arguments` is optional and defaults to empty. Names must be unique. Only the
-`nginx` service is supported in this phase; other names are rejected, not ignored.
+`arguments` defaults to empty, which is valid for Nginx. PHP requires
+`-b 127.0.0.1:<port>` with a port from 1 through 65535. Names must be unique.
+Only `nginx` and `php` are supported; either or both may be configured.
+Other names are rejected, not ignored.
 The Nginx backend reserves lifecycle, prefix, configuration, and PID options;
-`arguments` currently accepts only an empty string or `-q` (quiet config checks).
+Nginx `arguments` accepts only an empty string or `-q` (quiet config checks).
 This prevents configured control options from targeting another instance.
 
 `ConfigLoader` centrally resolves relative executable and working-directory paths
@@ -213,7 +221,81 @@ command or tray startup, with no watchers or automatic reload. Stop the service
 before changing its paths; restart the tray after editing the config. Changing
 paths while Nginx runs can leave its old runtime outside the active configuration.
 
-## Nginx lifecycle
+## PHP and the development site
+
+Place a complete local Windows PHP distribution containing `php-cgi.exe` and
+its required DLLs in `build/Release/bin/php`. Nothing is downloaded or installed
+automatically. Existing Nginx-only configurations still work; add the PHP entry
+above to enable the stack. Preserve your existing configuration when upgrading.
+
+The default site layout is:
+
+```text
+<yeet-directory>/
+  yeet.exe
+  yeet.json
+  www/index.php
+  bin/nginx/conf/nginx.conf
+  bin/php/php-cgi.exe
+  bin/php/php.ini          (optional)
+```
+
+Copy the repository's `www/index.php` into this web root if no user file exists.
+Manually install `resources/nginx.conf.example` as the runtime's `conf/nginx.conf`
+only if you want to replace that configuration. It uses `root ../../www`, relative
+to the default Nginx working directory, and sends PHP requests to
+`127.0.0.1:9000` using FastCGI. It includes the distribution's `fastcgi_params`,
+sets SCRIPT_FILENAME from the absolute `$realpath_root` and supplies REDIRECT_STATUS,
+and rejects missing scripts. The absolute root follows the
+[Nginx variable definition](https://nginx.org/en/docs/http/ngx_http_core_module.html#variables).
+Adjust the root if you configure a different Nginx directory layout. Match fastcgi_pass
+to the PHP port in `yeet.json` if you change it. No dynamic port selection occurs.
+
+```powershell
+.\build\Release\yeet.exe start | Out-Host
+.\build\Release\yeet.exe status | Out-Host
+# Open http://127.0.0.1:8080/index.php -- expected: Yeet PHP is working
+.\build\Release\yeet.exe restart | Out-Host
+.\build\Release\yeet.exe stop | Out-Host
+.\build\Release\yeet.exe start php | Out-Host
+.\build\Release\yeet.exe stop php | Out-Host
+```
+
+The service list explicitly starts PHP before Nginx and stops Nginx before PHP,
+regardless of JSON order. Restart stops the whole stack before starting it again.
+If startup fails, the error and earlier results are returned; already-running
+services are left running. If shutdown fails, later services are left running so
+PHP is not removed from under a draining Nginx. Individual commands intentionally
+affect only their named configured service. A session-wide named mutex serializes
+complete commands; per-runtime state files additionally protect process identities.
+
+PHP uses CreateProcessW without a shell or console, in its configured working
+directory. The backend explicitly passes `-c <workingDirectory>/php.ini` when
+that file exists, or `-n` for defaults when absent. It enables error logging to
+the absolute `logs/yeet-php-error.log` path. The optional
+`resources/php.ini.example` provides a few development settings. PHP's inherited
+environment otherwise remains intact, including any extra ini-scan settings;
+Yeet does not change global environment variables. These switches follow the
+[official PHP command-line documentation](https://www.php.net/manual/en/features.commandline.options.php).
+
+Startup observes the process for 1.5 seconds and checks one TCP ownership snapshot
+for the configured loopback listener. It never accepts another process's listener
+as PHP readiness. Failure stops only the just-launched child. This bounded check
+can reject a very slow initialization; it is not an HTTP application-health test.
+PHP stop uses the generic owned-process termination with a five-second wait; it
+does not drain requests, so use stack shutdown to drain Nginx first.
+`logs/yeet-php.state` stores the PID and creation time. Every later command checks
+those values and the executable path before acting. A dead PHP process or reused
+PID is reported stopped and its stale record cleared without touching the new owner.
+
+If a page returns 502, run `yeet status`, check the FastCGI port on both sides,
+and inspect Nginx's error log and PHP's log. Missing DLLs, early exits, inaccessible
+ini files, invalid arguments and occupied endpoints produce failures rather than
+a successful startup message. Some PHP configuration warnings are nonfatal and
+appear in PHP's log. Service status reports processes, not page health. PHP's own
+request-limit/environment behavior still applies; there is no automatic respawn.
+
+## Nginx lifecycle details
 
 Startup runs `nginx -t` first (five-second timeout), removes only the empty PID
 artifact that this check can create, launches the master with CreateProcessW,
@@ -269,6 +351,11 @@ CTest includes:
   occupied port, and a different working directory. **Skipped with code 77 when
   the binary is absent.** It downloads nothing and preserves files on failure
   for recovery and diagnosis.
+* `php_nginx_stack`: uses local PHP and Nginx copies with the fixed sample ports
+  9000/8080. It checks startup/shutdown ordering, PHP output through HTTP, local
+  ini discovery, individual commands, restart, a stopped backend's HTTP 502,
+  occupied PHP port, partial startup and unexpected PHP exit. It skips when
+  either runtime is missing and preserves failed test artifacts for recovery.
 
 No Nginx binary is tracked or downloaded by Yeet. The Phase 5 verification used
 an existing local Windows Nginx binary and passed startup, HTTP, status, duplicate
@@ -289,8 +376,9 @@ restart recovery can be checked manually by restarting Explorer in Task Manager.
 
 ## Source layout and limits
 
-* `src/core/ServiceManager.*`: shared commands, executable-relative paths,
-  transaction locking, and persistent master identity.
+* `src/core/ServiceManager.*`: shared named/stack commands and explicit service ordering.
+* `src/core/ServiceRuntime.*`: per-service state locking and persistent process identity.
+* `src/core/PhpService.*`: PHP launch options and on-demand listener ownership check.
 * `src/core/NginxService.*`: Nginx arguments, config validation, startup
   observation, PID-file validation, and graceful shutdown.
 * `src/core/Process.*`: generic move-only native process abstraction and bounded
@@ -309,7 +397,7 @@ There is no resident supervisor, process-tree recovery, or guaranteed crash
 atomicity between launching a child and saving its identity. A crash or storage
 failure in that interval can require manual recovery. Tray commands run
 synchronously and can block the UI for their bounded startup/shutdown waits.
-Future phases can add stronger recovery and readiness checks. PHP, MySQL,
+Future phases can add stronger recovery and readiness checks. MySQL,
 runtime switching, domains, hosts edits, HTTPS, installers,
 IPC, and automatic downloads remain outside this phase.
 

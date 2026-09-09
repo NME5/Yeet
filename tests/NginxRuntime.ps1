@@ -104,7 +104,15 @@ try {
     $listener = $null
     [void](Invoke-Yeet 'start' 0 'nginx started')
     [void](Invoke-Yeet 'stop nginx' 0 'stopped gracefully')
-    Write-Host 'PASS real Nginx lifecycle, HTTP, configuration failure, occupied port, duplicate start and foreign working directory'
+    # Validate the shipped FastCGI configuration even without an installed PHP.
+    Copy-Item -LiteralPath (Join-Path $NginxDirectory 'conf\fastcgi_params') -Destination (Join-Path $runtime 'conf')
+    New-Item -ItemType Directory -Path (Join-Path $testRoot 'www') | Out-Null
+    $sample = Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\resources\nginx.conf.example') -Raw
+    $sample = $sample.Replace('root ../../www;', 'root ../www;').Replace('127.0.0.1:8080', "127.0.0.1:$port")
+    [IO.File]::WriteAllText($configPath, $sample)
+    [void](Invoke-Yeet 'start' 0 'nginx started')
+    [void](Invoke-Yeet 'stop' 0 'stopped gracefully')
+    Write-Host 'PASS real Nginx lifecycle, HTTP, configuration failure, occupied port, duplicate start, foreign working directory and FastCGI sample syntax (not PHP execution)'
     $completed = $true
 } catch {
     Write-Host $_.ScriptStackTrace

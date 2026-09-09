@@ -1,6 +1,6 @@
 param(
     [Parameter(Mandatory = $true)][string]$Exe,
-    [string]$ExpectedVersion = '0.5.0',
+    [string]$ExpectedVersion = '0.6.0',
     [switch]$CliOnly
 )
 $ErrorActionPreference = 'Stop'
@@ -14,6 +14,10 @@ $statePath = Join-Path $logs 'yeet-nginx.state'
 $pidPath = Join-Path $logs 'yeet-nginx.pid'
 $nginxExe = Join-Path $runtime 'nginx.exe'
 $configPath = Join-Path $testDirectory 'yeet.json'
+$phpDirectory = Join-Path $testDirectory 'bin\php'
+$phpLogs = Join-Path $phpDirectory 'logs'
+$phpState = Join-Path $phpLogs 'yeet-php.state'
+$phpExe = Join-Path $phpDirectory 'php-cgi.exe'
 $validConfig = '{"services":[{"name":"nginx","executable":"bin/nginx/nginx.exe","workingDirectory":"bin/nginx","arguments":""}]}'
 
 function Invoke-Cli([string]$Command, [int]$ExpectedCode, [string]$ExpectedText, [bool]$ErrorOutput = $false) {
@@ -45,7 +49,7 @@ function Invoke-Cli([string]$Command, [int]$ExpectedCode, [string]$ExpectedText,
 
 try {
     Copy-Item -LiteralPath $originalExe -Destination $exePath
-    [void](Invoke-Cli '--help' 0 'command [nginx]')
+    [void](Invoke-Cli '--help' 0 'command [nginx|php]')
     [void](Invoke-Cli '-h' 0 'Usage: yeet')
     [void](Invoke-Cli '--version' 0 "Yeet $ExpectedVersion")
     [void](Invoke-Cli 'status' 1 'Configuration file not found or unreadable' $true)
@@ -60,7 +64,10 @@ try {
         @('{"services":[{"name":1}]}', 'Expected'),
         @('{"services":[{"name":"nginx","name":"nginx"}]}', 'Duplicate field'),
         @('{"services":[{"name":"nginx","executable":"x","workingDirectory":"x"},{"name":"nginx","executable":"x","workingDirectory":"x"}]}', 'Duplicate service name'),
-        @('{"services":[{"name":"php","executable":"x","workingDirectory":"x"}]}', 'Unsupported service'),
+        @('{"services":[{"name":"mysql","executable":"x","workingDirectory":"x"}]}', 'Unsupported service'),
+        @('{"services":[{"name":"php","executable":"x","workingDirectory":"x","arguments":"-S localhost:9000"}]}', 'php arguments'),
+        @('{"services":[{"name":"php","executable":"x","workingDirectory":"x","arguments":"-b 0.0.0.0:9000"}]}', 'php arguments'),
+        @('{"services":[{"name":"php","executable":"x","workingDirectory":"x","arguments":"-b 127.0.0.1:65536"}]}', 'port'),
         @('{"services":[{"name":"nginx","executable":"\uD800","workingDirectory":"x"}]}', 'surrogate'),
         @('{"services":[{"name":"nginx","executable":"\u0000","workingDirectory":"x"}]}', 'NUL'),
         @('{"services":[{"name":"nginx","executable":"\z","workingDirectory":"x"}]}', 'escape'),
@@ -84,6 +91,37 @@ try {
     $customConfig = $validConfig.Replace('bin/nginx', 'custom runtime').Replace('"name"', '"na\u006de"')
     [IO.File]::WriteAllText($configPath, $customConfig, (New-Object Text.UTF8Encoding($true)))
     [void](Invoke-Cli 'start' 1 (Join-Path $testDirectory 'custom runtime') $true)
+    [IO.File]::WriteAllText($configPath, $validConfig)
+    $stackConfig = '{"services":[{"name":"nginx","executable":"bin/nginx/nginx.exe","workingDirectory":"bin/nginx","arguments":""},{"name":"php","executable":"bin/php/php-cgi.exe","workingDirectory":"bin/php","arguments":"-b 127.0.0.1:9000"}]}'
+    [IO.File]::WriteAllText($configPath, $stackConfig)
+    $stackStatus = Invoke-Cli 'status' 0 'php  stopped'
+    if (!$stackStatus.Contains('nginx  stopped')) { throw 'Missing independent Nginx status' }
+    [void](Invoke-Cli 'start' 1 'PHP directory is unavailable' $true)
+    [void](Invoke-Cli 'start php' 1 'PHP directory is unavailable' $true)
+    $stackStop = Invoke-Cli 'stop' 0 'php is already stopped'
+    if ($stackStop.IndexOf('nginx') -gt $stackStop.IndexOf('php')) { throw 'Wrong shutdown order' }
+    [void](Invoke-Cli 'status mysql' 2 'Unknown service: mysql' $true)
+    New-Item -ItemType Directory -Path $phpDirectory -Force | Out-Null
+    [void](Invoke-Cli 'start php' 1 'PHP executable missing or invalid' $true)
+    [IO.File]::WriteAllText($phpExe, 'Deliberately not a PE executable.')
+    [void](Invoke-Cli 'start php' 1 'Failed to start PHP' $true)
+    [IO.File]::WriteAllBytes($phpState, [byte[]]@(1,2,3))
+    [void](Invoke-Cli 'stop php' 1 'Failed to validate PHP process identity' $true)
+    # An identity pointing at this test runner must fail the executable check.
+    # If ownership protection regresses, this child command would kill the test.
+    $self = [Diagnostics.Process]::GetCurrentProcess()
+    try {
+        $stream = [IO.File]::Open($phpState, [IO.FileMode]::Create)
+        $writer = New-Object IO.BinaryWriter($stream)
+        try {
+            $writer.Write([uint32]0x4E344559)
+            $writer.Write([uint32]$self.Id)
+            $writer.Write([uint64]$self.StartTime.ToUniversalTime().ToFileTimeUtc())
+        } finally { $writer.Dispose() }
+        [void](Invoke-Cli 'stop php' 1 'Failed to validate PHP process identity' $true)
+    } finally { $self.Dispose() }
+    [IO.File]::WriteAllBytes($phpState, [byte[]]@())
+    [void](Invoke-Cli 'stop php' 0 'already stopped')
     [IO.File]::WriteAllText($configPath, $validConfig)
     foreach ($suffix in @('', ' nginx')) {
         [void](Invoke-Cli "status$suffix" 0 'nginx  stopped (not installed')
@@ -223,10 +261,10 @@ try {
     throw
 } finally {
     # Exact test artifacts only; no recursive computed-path deletion.
-    foreach ($file in @($statePath, $pidPath, $nginxExe, $exePath, $configPath)) {
+    foreach ($file in @($statePath, $pidPath, $nginxExe, $exePath, $configPath, $phpState, $phpExe)) {
         if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file }
     }
-    foreach ($directory in @($logs, $runtime, (Join-Path $testDirectory 'bin'), $testDirectory)) {
+    foreach ($directory in @($logs, $runtime, $phpLogs, $phpDirectory, (Join-Path $testDirectory 'bin'), $testDirectory)) {
         if (Test-Path -LiteralPath $directory) { [IO.Directory]::Delete($directory) }
     }
 }

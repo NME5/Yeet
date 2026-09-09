@@ -1,38 +1,19 @@
 #pragma once
-
-#include "NginxService.h"
-
-#include <string>
-
+#include "ServiceRuntime.h"
+#include <memory>
+#include <vector>
+#include <string_view>
 namespace yeet {
-
-struct ServiceResult {
-    int exitCode;
-    std::wstring message;
-};
-
-// Both frontends use this backend. A small, exclusively opened state file lets
-// independent commands safely reopen the Nginx master without a resident broker.
 class ServiceManager {
 public:
     explicit ServiceManager(const AppConfig& config);
-    ServiceResult startAll();
-    ServiceResult stopAll();
-    ServiceResult restartAll();
-    ServiceResult status();
-
+    ServiceResult startAll() { return command(Operation::Start); }
+    ServiceResult stopAll() { return command(Operation::Stop); }
+    ServiceResult restartAll() { return command(Operation::Restart); }
+    ServiceResult status() { return command(Operation::Status); }
+    ServiceResult command(Operation operation, std::wstring_view name = {});
 private:
-    enum class Operation { Start, Stop, Restart, Status };
-    ServiceResult execute(Operation operation);
-    UniqueHandle acquireState(DWORD& error) const;
-    bool loadService(HANDLE state, DWORD& error);
-    bool saveService(HANDLE state, DWORD& error) const;
-    bool clearService(HANDLE state, DWORD& error) const noexcept;
-    NginxService nginx_;
-    std::wstring stateFilePath_;
-    Process master_;
-    unsigned long long expectedCreationTime_ = 0;
-    bool stopRequested_ = false;
+    struct Entry { std::wstring name; std::unique_ptr<ServiceRuntime> runtime; };
+    std::vector<Entry> services_; // Dependency order: PHP, then Nginx.
 };
-
-} // namespace yeet
+}

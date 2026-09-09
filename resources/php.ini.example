@@ -1,0 +1,5 @@
+; Optional local development settings. Copy manually to bin/php/php.ini.
+; Yeet supplies log_errors and logs/yeet-php-error.log on the command line.
+display_errors = Off
+cgi.fix_pathinfo = 0
+date.timezone = UTC

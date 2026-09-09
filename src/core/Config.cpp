@@ -1,4 +1,5 @@
 #include "Config.h"
+#include "PhpService.h"
 #include "Win32.h"
 #include <fstream>
 #include <set>
@@ -145,13 +146,14 @@ AppConfig ConfigLoader::load(const std::filesystem::path& file) {
             throw ConfigError{L"Could not decode UTF-8 configuration"};
         auto config = Parser(std::move(text)).parse();
         for (auto& service : config.services) {
-            if (service.name != L"nginx") throw ConfigError{L"Unsupported service: " + service.name + L". Only nginx is supported in this phase."};
+            if (service.name != L"nginx" && service.name != L"php") throw ConfigError{L"Unsupported service: " + service.name + L". Supported services: nginx, php."};
             service.executable = resolve(file.parent_path(), service.executable);
             service.workingDirectory = resolve(file.parent_path(), service.workingDirectory);
             // Lifecycle/path/PID options belong to the Nginx backend. Allow the
             // benign quiet switch, but never a configured -s, -t, or PID override.
-            if (!service.arguments.empty() && service.arguments != L"-q")
+            if (service.name == L"nginx" && !service.arguments.empty() && service.arguments != L"-q")
                 throw ConfigError{L"nginx arguments must be empty or -q; lifecycle and path options are managed by Yeet."};
+            if (service.name == L"php") static_cast<void>(PhpService::port(service.arguments));
         }
         return config;
     } catch (const ConfigError& error) {
