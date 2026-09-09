@@ -22,6 +22,8 @@ public:
     bool open(DWORD processId, DWORD& error) noexcept;
     bool stop(DWORD timeoutMilliseconds, DWORD& error) noexcept;
     bool isRunning(DWORD* error = nullptr) const noexcept;
+    // Waits on demand without releasing identity; timeout is ERROR_TIMEOUT.
+    bool waitForExit(DWORD timeoutMilliseconds, DWORD& exitCode, DWORD& error) const noexcept;
     DWORD pid() const noexcept { return processId_; }
     unsigned long long creationTime(DWORD& error) const noexcept;
     std::wstring executablePath(DWORD& error) const;

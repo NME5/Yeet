@@ -1,6 +1,6 @@
 #pragma once
 
-#include "Process.h"
+#include "NginxService.h"
 
 #include <string>
 
@@ -12,7 +12,7 @@ struct ServiceResult {
 };
 
 // Both frontends use this backend. A small, exclusively opened state file lets
-// independent commands safely reopen the test child without a resident broker.
+// independent commands safely reopen the Nginx master without a resident broker.
 class ServiceManager {
 public:
     ServiceManager();
@@ -25,13 +25,14 @@ private:
     enum class Operation { Start, Stop, Restart, Status };
     ServiceResult execute(Operation operation);
     UniqueHandle acquireState(DWORD& error) const;
-    bool loadTestService(HANDLE state, DWORD& error);
-    bool saveTestService(HANDLE state, DWORD& error) const;
-    bool clearTestService(HANDLE state, DWORD& error) const noexcept;
+    bool loadService(HANDLE state, DWORD& error);
+    bool saveService(HANDLE state, DWORD& error) const;
+    bool clearService(HANDLE state, DWORD& error) const noexcept;
+    NginxService nginx_;
     std::wstring stateFilePath_;
-    std::wstring executablePath_;
-    Process testService_;
+    Process master_;
     unsigned long long expectedCreationTime_ = 0;
+    bool stopRequested_ = false;
 };
 
 } // namespace yeet

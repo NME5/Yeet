@@ -1,6 +1,6 @@
 param(
     [Parameter(Mandatory = $true)][string]$Exe,
-    [string]$ExpectedVersion = '0.3.0',
+    [string]$ExpectedVersion = '0.4.0',
     [switch]$CliOnly
 )
 $ErrorActionPreference = 'Stop'
@@ -8,148 +8,83 @@ $originalExe = (Resolve-Path -LiteralPath $Exe).Path
 $testDirectory = Join-Path ([IO.Path]::GetDirectoryName($originalExe)) ('Yeet smoke ' + [char]0x03A9 + ' ' + [guid]::NewGuid())
 New-Item -ItemType Directory -Path $testDirectory | Out-Null
 $exePath = Join-Path $testDirectory 'yeet.exe'
-$otherExe = Join-Path $testDirectory 'other.exe'
-$statePath = Join-Path $testDirectory 'Yeet\test-service.state'
-$ownedChildren = New-Object 'System.Collections.Generic.List[System.Diagnostics.Process]'
-$originalAppData = [Environment]::GetEnvironmentVariable('LOCALAPPDATA', 'Process')
+$runtime = Join-Path $testDirectory 'bin\nginx'
+$logs = Join-Path $runtime 'logs'
+$statePath = Join-Path $logs 'yeet-nginx.state'
+$pidPath = Join-Path $logs 'yeet-nginx.pid'
+$nginxExe = Join-Path $runtime 'nginx.exe'
 
-function Start-Cli([string]$Command) {
-    $info = New-Object System.Diagnostics.ProcessStartInfo
+function Invoke-Cli([string]$Command, [int]$ExpectedCode, [string]$ExpectedText, [bool]$ErrorOutput = $false) {
+    $info = New-Object Diagnostics.ProcessStartInfo
     $info.FileName = $exePath
     $info.Arguments = $Command
+    # Deliberately unrelated to the executable/runtime directory.
+    $info.WorkingDirectory = [IO.Path]::GetDirectoryName($originalExe)
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true
     $info.RedirectStandardOutput = $true
     $info.RedirectStandardError = $true
-    return [Diagnostics.Process]::Start($info)
-}
-
-function Finish-Cli([Diagnostics.Process]$Process) {
+    $process = [Diagnostics.Process]::Start($info)
     try {
-        $outTask = $Process.StandardOutput.ReadToEndAsync()
-        $errTask = $Process.StandardError.ReadToEndAsync()
-        if (!$Process.WaitForExit(10000)) {
-            $Process.Kill()
-            $Process.WaitForExit()
-            throw 'CLI timed out.'
-        }
+        $outTask = $process.StandardOutput.ReadToEndAsync()
+        $errTask = $process.StandardError.ReadToEndAsync()
+        if (!$process.WaitForExit(10000)) { $process.Kill(); $process.WaitForExit(); throw 'CLI timeout' }
         $stdout = $outTask.GetAwaiter().GetResult()
         $stderr = $errTask.GetAwaiter().GetResult()
-        if ($stdout -match 'started \(PID (\d+)\)') {
-            $child = [Diagnostics.Process]::GetProcessById([int]$Matches[1])
-            # Retain a real process handle for failure cleanup, never just a PID.
-            [void]$child.Handle
-            $ownedChildren.Add($child)
+        $actual = if ($ErrorOutput) { $stderr } else { $stdout }
+        $other = if ($ErrorOutput) { $stdout } else { $stderr }
+        if ($process.ExitCode -ne $ExpectedCode -or !$actual.Contains($ExpectedText) -or $other.Length) {
+            throw "CLI $Command failed: exit=$($process.ExitCode); stdout=$stdout; stderr=$stderr"
         }
-        return [pscustomobject]@{ Code = $Process.ExitCode; Out = $stdout; Err = $stderr }
-    } finally { $Process.Dispose() }
-}
-
-function Invoke-Cli([string]$Command, [int]$ExpectedCode, [string]$ExpectedText, [bool]$ErrorOutput = $false) {
-    $result = Finish-Cli (Start-Cli $Command)
-    $actual = if ($ErrorOutput) { $result.Err } else { $result.Out }
-    $other = if ($ErrorOutput) { $result.Out } else { $result.Err }
-    if ($result.Code -ne $ExpectedCode -or !$actual.Contains($ExpectedText) -or $other.Length -ne 0) {
-        throw "CLI check failed: $Command; exit=$($result.Code); stdout=$($result.Out); stderr=$($result.Err)"
-    }
-    Write-Host "PASS CLI $Command (exit $ExpectedCode)"
-    return $actual
-}
-
-function Write-Identity([Diagnostics.Process]$Child, [long]$CreationTime) {
-    [byte[]]$record = [BitConverter]::GetBytes([uint32]0x54334559) +
-        [BitConverter]::GetBytes([uint32]$Child.Id) + [BitConverter]::GetBytes($CreationTime)
-    [IO.File]::WriteAllBytes($statePath, $record)
+        Write-Host "PASS CLI $Command (exit $ExpectedCode)"
+        return $actual
+    } finally { $process.Dispose() }
 }
 
 try {
-    # Inherit the environment directly: CTest may supply Path and PATH together,
-    # which the .NET Framework child-environment dictionary cannot represent.
-    [Environment]::SetEnvironmentVariable('LOCALAPPDATA', $testDirectory, 'Process')
     Copy-Item -LiteralPath $originalExe -Destination $exePath
-    [void](Invoke-Cli '--help' 0 'Usage: yeet')
+    [void](Invoke-Cli '--help' 0 'command [nginx]')
     [void](Invoke-Cli '-h' 0 'Usage: yeet')
     [void](Invoke-Cli '--version' 0 "Yeet $ExpectedVersion")
-    [void](Invoke-Cli 'stop' 0 'already stopped')
-    [void](Invoke-Cli 'status' 0 'stopped')
-    [void](Invoke-Cli 'start' 0 'started (PID ')
-    $first = $ownedChildren[$ownedChildren.Count - 1]
-    [void](Invoke-Cli 'status' 0 "running  PID $($first.Id)")
-    [void](Invoke-Cli 'start' 1 'already running' $true)
-    [void](Invoke-Cli 'restart' 0 'started (PID ')
-    if (!$first.WaitForExit(5000)) { throw 'Restart did not stop the original child.' }
-    $restarted = $ownedChildren[$ownedChildren.Count - 1]
-    if ($restarted.Id -eq $first.Id) { throw 'Restart did not replace the child.' }
-    [void](Invoke-Cli 'status' 0 "running  PID $($restarted.Id)")
-    [void](Invoke-Cli 'stop' 0 'stopped')
-    if (!$restarted.WaitForExit(5000)) { throw 'Stop did not terminate the child.' }
-    [void](Invoke-Cli 'stop' 0 'already stopped')
-
-    # Every public operation keeps the record exclusively open for its transaction.
-    $lock = [IO.File]::Open($statePath, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
-    try {
-        [void](Invoke-Cli 'start' 1 'Win32 error: 32' $true)
-        [void](Invoke-Cli '--help' 0 'Usage: yeet')
-    } finally { $lock.Dispose() }
-
-    $concurrent = @()
-    try {
-        for ($index = 0; $index -lt 6; ++$index) { $concurrent += Start-Cli 'start' }
-        $outcomes = @($concurrent | ForEach-Object { Finish-Cli $_ })
-        $concurrent = @()
-        if (@($outcomes | Where-Object { $_.Code -eq 0 }).Count -ne 1) {
-            throw 'Concurrent starts must create exactly one service.'
-        }
-        foreach ($outcome in $outcomes) {
-            if ($outcome.Code -ne 0 -and ($outcome.Code -ne 1 -or
-                ($outcome.Err -notmatch 'already running|Win32 error: 32'))) {
-                throw 'Unexpected concurrent-start failure.'
-            }
-        }
-    } finally {
-        foreach ($pending in $concurrent) {
-            try { if (!$pending.HasExited) { $pending.Kill(); $pending.WaitForExit() } } finally { $pending.Dispose() }
-        }
+    foreach ($suffix in @('', ' nginx')) {
+        [void](Invoke-Cli "status$suffix" 0 'nginx  stopped (not installed')
+        [void](Invoke-Cli "stop$suffix" 0 'already stopped')
+        [void](Invoke-Cli "start$suffix" 1 $runtime $true)
+        [void](Invoke-Cli "restart$suffix" 1 $runtime $true)
     }
-    Write-Host 'PASS concurrent starts and exclusive state lock'
-    $external = $ownedChildren[$ownedChildren.Count - 1]
-    $external.Kill()
-    $external.WaitForExit()
-    [void](Invoke-Cli 'status' 0 'stopped')
-    [void](Invoke-Cli 'start' 0 'started (PID ')
-    [void](Invoke-Cli 'stop' 0 'stopped')
-
-    [IO.File]::WriteAllBytes($statePath, [byte[]]@(1, 2, 3))
-    [void](Invoke-Cli 'status' 1 'Win32 error: 13' $true)
-    [void](Invoke-Cli 'start' 1 'Win32 error: 13' $true)
-    [IO.File]::WriteAllBytes($statePath, [byte[]]@())
-
-    # A controlled unrelated image must never be stopped, even with a valid PID/time.
-    Copy-Item -LiteralPath $originalExe -Destination $otherExe
-    $otherInfo = New-Object Diagnostics.ProcessStartInfo
-    $otherInfo.FileName = $otherExe
-    $otherInfo.Arguments = '--yeet-test-service'
-    $otherInfo.UseShellExecute = $false
-    $otherInfo.CreateNoWindow = $true
-    $unrelated = [Diagnostics.Process]::Start($otherInfo)
-    [void]$unrelated.Handle
-    $ownedChildren.Add($unrelated)
-    Write-Identity $unrelated ($unrelated.StartTime.ToFileTimeUtc())
-    [void](Invoke-Cli 'stop' 1 'Win32 error: 13' $true)
-    if ($unrelated.HasExited) { throw 'Stopped an unrelated image.' }
-    Write-Identity $unrelated ($unrelated.StartTime.ToFileTimeUtc() + 1)
-    [void](Invoke-Cli 'stop' 0 'already stopped')
-    if ($unrelated.HasExited) { throw 'Stopped a process with mismatched creation time.' }
-    $unrelated.Kill()
-    $unrelated.WaitForExit()
-    Write-Host 'PASS malformed record, unrelated image and stale identity protection'
-
     [void](Invoke-Cli 'unknown' 2 'Unknown command' $true)
     [void](Invoke-Cli '""' 2 'Unknown command' $true)
-    foreach ($command in @('--help', '--version', 'start', 'stop', 'restart', 'status')) {
-        [void](Invoke-Cli "$command extra" 2 'Expected exactly one command' $true)
+    foreach ($command in @('start', 'stop', 'restart', 'status')) {
+        [void](Invoke-Cli "$command php" 2 'Unknown service: php' $true)
+        [void](Invoke-Cli "$command nginx extra" 2 'Expected a command' $true)
     }
+    [void](Invoke-Cli '--help nginx' 2 'does not accept a service name' $true)
+    [void](Invoke-Cli '--version nginx' 2 'does not accept a service name' $true)
 
+    New-Item -ItemType Directory -Path $logs -Force | Out-Null
+    [void](Invoke-Cli 'start' 1 $nginxExe $true)
+    [void](Invoke-Cli 'stop' 0 'already stopped')
+    $lock = [IO.File]::Open($statePath, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+    try {
+        [void](Invoke-Cli 'start nginx' 1 'Win32 error: 32' $true)
+        [void](Invoke-Cli '--help' 0 'Usage: yeet')
+    } finally { $lock.Dispose() }
+    [IO.File]::WriteAllBytes($statePath, [byte[]]@(1,2,3))
+    [void](Invoke-Cli 'status nginx' 1 'Win32 error: 13' $true)
+    [IO.File]::WriteAllBytes($statePath, [byte[]]@())
+    # Not a fake Nginx: this deliberately invalid binary must fail CreateProcessW.
+    [IO.File]::WriteAllText($nginxExe, 'This is not an executable.')
+    $invalidBinary = Invoke-Cli 'start nginx' 1 'Could not launch nginx -t' $true
+    if ($invalidBinary -notmatch 'Win32 error: (193|216)\b') { throw "Unexpected invalid-image error: $invalidBinary" }
+    foreach ($pidText in @('invalid', '42949672960', '0')) {
+        [IO.File]::WriteAllText($pidPath, $pidText)
+        [void](Invoke-Cli 'start nginx' 1 'Win32 error: 13' $true)
+    }
+    [IO.File]::WriteAllText($pidPath, '12345')
+    [void](Invoke-Cli 'start nginx' 1 'reserved Nginx PID file' $true)
+    Remove-Item -LiteralPath $pidPath
+    Remove-Item -LiteralPath $nginxExe
+    Write-Host 'PASS missing/broken installation, state lock and reserved PID protection (no real Nginx)'
     if ($CliOnly) { return }
 Add-Type @'
 using System;
@@ -228,17 +163,11 @@ try {
     Write-Host $_.ScriptStackTrace
     throw
 } finally {
-    [Environment]::SetEnvironmentVariable('LOCALAPPDATA', $originalAppData, 'Process')
-    foreach ($child in $ownedChildren) {
-        try {
-            if (!$child.HasExited) { $child.Kill(); $child.WaitForExit() }
-        } finally { $child.Dispose() }
-    }
-    # Remove only the known test files; never recursively delete a computed path.
-    foreach ($file in @($statePath, $exePath, $otherExe)) {
+    # Exact test artifacts only; no recursive computed-path deletion.
+    foreach ($file in @($statePath, $pidPath, $nginxExe, $exePath)) {
         if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file }
     }
-    $stateDirectory = Join-Path $testDirectory 'Yeet'
-    if (Test-Path -LiteralPath $stateDirectory) { [IO.Directory]::Delete($stateDirectory) }
-    [IO.Directory]::Delete($testDirectory)
+    foreach ($directory in @($logs, $runtime, (Join-Path $testDirectory 'bin'), $testDirectory)) {
+        if (Test-Path -LiteralPath $directory) { [IO.Directory]::Delete($directory) }
+    }
 }

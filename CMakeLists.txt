@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(Yeet VERSION 0.3.0 LANGUAGES CXX)
+project(Yeet VERSION 0.4.0 LANGUAGES CXX)
 
 if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR "Yeet requires MSVC targeting x64 Windows.")
@@ -9,7 +9,7 @@ add_executable(yeet WIN32
     src/main.cpp
     src/cli/Cli.cpp
     src/core/Process.cpp
-    src/core/TestService.cpp
+    src/core/NginxService.cpp
     src/core/ServiceManager.cpp
     src/ui/Tray.cpp
 )
@@ -48,4 +48,9 @@ if(BUILD_TESTING)
     set_tests_properties(cli_smoke PROPERTIES TIMEOUT 60)
     add_test(NAME process_lifecycle COMMAND process_tests)
     set_tests_properties(process_lifecycle PROPERTIES TIMEOUT 60)
+    add_test(NAME nginx_runtime COMMAND "${POWERSHELL_EXECUTABLE}"
+        -NoProfile -ExecutionPolicy Bypass
+        -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/NginxRuntime.ps1"
+        -Exe "$<TARGET_FILE:yeet>" -NginxDirectory "$<TARGET_FILE_DIR:yeet>/bin/nginx")
+    set_tests_properties(nginx_runtime PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)
 endif()

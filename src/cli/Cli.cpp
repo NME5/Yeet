@@ -70,18 +70,24 @@ bool writeCli(std::wstring_view message, bool error) {
 }
 
 int runCli(int argc, wchar_t* const* argv, ServiceManager& services) {
-    ServiceResult result{2, L"Expected exactly one command. Use yeet --help for usage."};
-    if (argc == 2) {
+    ServiceResult result{2, L"Expected a command and optional service name. Use yeet --help for usage."};
+    if (argc == 2 || argc == 3) {
         result = {2, L"Unknown command. Use yeet --help for usage."};
         const std::wstring_view command(argv[1]);
-        if (command == L"--help" || command == L"-h") {
+        const bool serviceCommand = command == L"start" || command == L"stop" ||
+            command == L"restart" || command == L"status";
+        if (argc == 3 && !serviceCommand) {
+            result = {2, L"This command does not accept a service name. Use yeet --help for usage."};
+        } else if (argc == 3 && std::wstring_view(argv[2]) != L"nginx") {
+            result = {2, L"Unknown service: " + std::wstring(argv[2]) + L". Available service: nginx."};
+        } else if (command == L"--help" || command == L"-h") {
             result = {0,
-                L"Usage: yeet [command]\n\n"
+                L"Usage: yeet [command [nginx]]\n\n"
                 L"  (no command)  Launch the notification-area application\n"
-                L"  start         Start the test service\n"
-                L"  stop          Stop the test service\n"
-                L"  restart       Stop and start the test service\n"
-                L"  status        Show the test service state and PID\n"
+                L"  start         Validate config and start Nginx\n"
+                L"  stop          Gracefully stop Nginx\n"
+                L"  restart       Stop and start Nginx\n"
+                L"  status        Show the Nginx master state and PID\n"
                 L"  --help, -h    Show this help\n"
                 L"  --version     Show version\n\n"
                 L"Exit codes: 0 success, 1 runtime/output failure, 2 invalid arguments."};

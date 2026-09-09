@@ -92,176 +92,172 @@ Through it, I am exploring native Windows development, application architecture,
 
 ## Status
 
-**Phase 3: native process management for a test service.**
+**Phase 4: Nginx integration.** Both the tray and CLI call the same service backend.
+Running `yeet` without arguments launches the notification-area UI; right-click
+its icon for Start, Stop, Restart, Status, and Exit. Windows may put the icon in
+the overflow area. Exiting the tray leaves Nginx running; use `yeet stop` to stop it.
+Yeet blocks in its Win32 message loop when idle, with no monitoring threads or timers.
 
-Running `yeet` creates one hidden Win32 window and a notification-area icon.
-Right-click the icon for **Start Services**, **Stop Services**, **Restart Services**,
-**Status**, and **Exit Yeet**. Windows may initially place the icon in the notification overflow.
-The current icon is the shared Windows application icon. Clicking it shows status.
-Exit Yeet removes the icon and closes the process; launching Yeet again while it
-is running exits successfully without creating another tray instance.
+## Build and try it (Windows x64)
 
-The thread blocks in `GetMessageW` when idle. There are no timers, polling loops,
-worker threads, or network requests. The optional test child also blocks while idle.
-The tray is restored
-when Explorer broadcasts `TaskbarCreated`. Graceful Windows session shutdown is
-handled too. Forced termination cannot guarantee notification-icon cleanup.
-
-## Build (Windows x64)
-
-Install Visual Studio 2022 with **Desktop development with C++**, including the
-MSVC x64 tools, a Windows SDK, and CMake 3.24 or later. In a Developer PowerShell
-or terminal where CMake is available, run from the repository root:
+Install Visual Studio 2022 with Desktop development with C++, a Windows SDK,
+and CMake 3.24+. From a Developer PowerShell in this repository:
 
 ```powershell
-cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
 cmake --build build --config Release
 ctest --test-dir build -C Release --output-on-failure
-```
-
-The executable is `build\Release\yeet.exe`. Release uses the static MSVC runtime
-(`/MT`); Debug uses `/MTd`. Compilation enables C++20, Unicode Win32 APIs, and
-`/W4`. No third-party runtime DLLs or service downloads are required.
-
-```powershell
+.\build\Release\yeet.exe --help | Out-Host
 .\build\Release\yeet.exe
-.\build\Release\yeet.exe --help
-.\build\Release\yeet.exe --version
-.\build\Release\yeet.exe status
 ```
 
-Add the executable's directory to PATH to use `yeet` without `.exe`. Windows'
-usual PATHEXT setting resolves that suffix. PowerShell requires `./` or `.\` for
-an executable in the current directory when it is not on PATH.
+The executable is `build\Release\yeet.exe`. C++20, Unicode Win32 APIs, and
+MSVC /W4 are enabled. Release uses /MT, so Yeet needs no separate MSVC runtime DLLs.
 
-## CLI behavior and exit codes
+Nginx is **not downloaded or bundled**. Manually place a complete Windows Nginx
+distribution (1.19.5 or newer, for the `-e` option) beside the executable:
 
-Arguments select CLI mode before any tray window or instance mutex is created.
-`--help` (or `-h`) and `--version` print information. `start`, `stop`, `restart`,
-and `status` use the same `ServiceManager` as the tray menu. In Phase 3 they manage
-a harmless Yeet test child that waits without consuming CPU. It exists only to
-exercise the generic process backend; no Nginx, PHP, or database process is started.
-Unknown commands and extra arguments are rejected.
+```text
+build/Release/
+├── yeet.exe
+└── bin/nginx/
+    ├── nginx.exe
+    ├── conf/nginx.conf
+    ├── logs/
+    └── ...other distribution files...
+```
 
-* `0`: success (including stopping an already stopped child and an existing tray instance).
-* `1`: runtime/output failure, duplicate start, or another service command holding the state lock.
-* `2`: invalid arguments.
+Use a writable directory; administrator privileges are not required. The runtime
+path is derived from `GetModuleFileNameW`, never the caller's current directory.
+Moving the application requires moving its runtime with it, after stopping Nginx.
 
-Windows API failures include the Win32 error number and system description.
-Starting an already running service returns `1` without replacing it. Restart
-stops the previous child before launching its replacement. Closing the tray or
-exiting a CLI command leaves the test service running; use `yeet stop` to stop it.
-
-Try the lifecycle in PowerShell from the project root. Piping to `Out-Host` makes
-PowerShell wait for each GUI-subsystem command to complete:
+Keep your own configuration, or manually copy
+[resources/nginx.conf.example](resources/nginx.conf.example) to the runtime's
+`conf/nginx.conf` for a minimal response at http://127.0.0.1:8080/.
+Yeet never overwrites your config. Remove/comment any active `pid` directive:
+Yeet supplies its own reserved `logs/yeet-nginx.pid` through `-g`.
+The example already follows this convention.
 
 ```powershell
-.\build\Release\yeet.exe start | Out-Host
+.\build\Release\yeet.exe start nginx | Out-Host
 .\build\Release\yeet.exe status | Out-Host
 .\build\Release\yeet.exe restart | Out-Host
-.\build\Release\yeet.exe stop | Out-Host
-.\build\Release\yeet.exe stop | Out-Host
+.\build\Release\yeet.exe stop nginx | Out-Host
 ```
 
-The first start reports a PID, status reports that PID as running, restart reports
-a new PID, and the second stop reports already stopped. With no arguments, Yeet
-continues to launch the notification-area UI.
+The optional `nginx` suffix is accepted for all four service commands.
+`--help` / `-h` and `--version` are also supported. Unknown commands/services
+return exit code 2; runtime failures and duplicate starts return 1; success and
+stopping an already stopped service return 0. Missing Nginx produces a setup
+error on start; status reports stopped/not installed.
 
-Normal output goes to stdout; errors go to stderr. Console text uses Unicode;
-redirected output uses UTF-8. This is a Windows GUI-subsystem executable to avoid
-a flashing console when launched graphically. CLI mode attaches to the parent
-console or uses inherited pipe/file handles without opening a new console.
-Some interactive shells, notably `cmd.exe`, do not wait for GUI executables, so
-the prompt can appear before output. For deterministic completion and exit-code
-checking, use `start /wait "" yeet.exe --help` in cmd, or in PowerShell:
+Normal output goes to stdout, errors to stderr. Redirected output is UTF-8.
+Yeet is a GUI-subsystem executable to avoid console flashes. Piping to Out-Host
+makes PowerShell wait for output; to inspect its exit code reliably:
 
 ```powershell
-$p = Start-Process .\build\Release\yeet.exe -ArgumentList '--help' -NoNewWindow -Wait -PassThru
+$p = Start-Process .\build\Release\yeet.exe -ArgumentList 'status' -NoNewWindow -Wait -PassThru
 $p.ExitCode
 ```
 
+In cmd.exe use `start /wait "" yeet.exe status`. You can add the executable's
+directory to PATH yourself; Yeet does not change PATH.
+
+## Service behavior
+
+Startup runs `nginx -t` first (five-second timeout), removes only the empty PID
+artifact that this check can create, launches the master with CreateProcessW,
+and observes it for three seconds to detect early failures such as an occupied
+port. Every invocation uses the runtime directory as its working directory,
+`-p ./`, `-c conf/nginx.conf`, and the reserved PID directive.
+Errors identify `logs/yeet-nginx-error.log` and any configured error_log.
+The startup check is not an HTTP readiness or ongoing worker-health probe.
+
+Windows Nginx uses a master and workers. Stop validates the recorded master's
+PID, creation time, executable path, and reserved PID file before invoking
+`nginx -s quit`. It then waits up to ten seconds for the master to drain workers
+and exit. Restart completes that shutdown before starting again.
+A shutdown timeout retains the identity for later status/stop attempts.
+Yeet does not force-kill the master or kill processes by name, because killing
+only a master could strand workers. Only a timed-out short-lived configuration
+or control child may be terminated through its exact owned handle.
+
+Status checks the recorded master on demand. It reports running, stopping,
+stopped, or an identity/abnormal-exit error; it does not enumerate unrelated
+Nginx installations. The reserved PID file prevents the normal control command
+from targeting a manually launched stock instance using `logs/nginx.pid`.
+
+The small `logs/yeet-nginx.state` record stores PID and creation time.
+An exclusive file handle serializes CLI/tray commands, including both halves
+of restart. A concurrent command fails promptly and can be retried.
+Unexpected master exit, PID reuse, malformed state, or an unverified PID file
+fails conservatively and retains recovery information. Inspect the logs and
+confirm that this runtime's master and workers have all stopped before manually
+removing stale `yeet-nginx.state` and `yeet-nginx.pid` files. Never remove live
+service bookkeeping. This is local coordination, not a security boundary.
+
+The design follows the official [Nginx Windows documentation](https://nginx.org/en/docs/windows.html),
+[command-line options](https://nginx.org/en/docs/switches.html), and
+[Windows master/worker implementation](https://github.com/nginx/nginx/blob/master/src/os/win32/ngx_process_cycle.c).
+Configuration-test PID handling follows [Nginx's cycle implementation](https://github.com/nginx/nginx/blob/master/src/core/ngx_cycle.c).
+
 ## Validation
 
-CTest exercises the entire CLI lifecycle, exact exit codes, stdout/stderr routing,
-invalid and extra arguments, simultaneous starts, state-file locking, malformed
-records, stale creation times, and rejection of an unrelated executable. The
-native process tests cover missing executables, early exit (including code 259),
-external termination, repeated start/stop, move semantics, working directories,
-quoted arguments and shell metacharacters, paths containing spaces and Unicode,
-and unchanged process/thread handle counts across 40 start/stop cycles.
-The CLI checks run without a desktop or Explorer and use isolated temporary
-LocalAppData state. They never stop the user's normal test service. Cleanup retains
-handles to test-created children, so a failed check can terminate only those children.
-PowerShell is used only by the test harness, not by Yeet. Configure with
-`-DBUILD_TESTING=OFF` to build only Yeet; `process_tests.exe` is a test helper, not
-a required runtime dependency.
-For additional hidden-window, single-instance, and clean-exit checks
-on an interactive Windows desktop with Explorer running:
+CTest includes:
+
+* `cli_smoke`: help/version, optional service names, exit codes and output
+  streams, missing/invalid executables, state locking, malformed state, and
+  reserved PID protection. It uses an isolated directory with spaces and Unicode
+  and deliberately launches from a different working directory.
+* `process_lifecycle`: native launch/wait/termination, early exits including
+  exit code 259, move semantics, quoting, working directories, and handle counts
+  across 40 start/stop cycles.
+* `nginx_runtime`: uses a real local binary in an isolated copy to test start,
+  status, HTTP response, duplicate start, restart, graceful stop, invalid config,
+  occupied port, and a different working directory. **Skipped with code 77 when
+  the binary is absent.** It downloads nothing and preserves files on failure
+  for recovery and diagnosis.
+
+The repository currently contains no Nginx binary. Real server startup, HTTP,
+configuration rejection, port conflicts, and graceful master/worker shutdown
+therefore require a local runtime before they can be validated.
+PowerShell is used only by tests. `-DBUILD_TESTING=OFF` builds only Yeet.
+
+For additional hidden-window, single-instance, icon cleanup, and idle checks
+on an interactive desktop with Explorer running:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File tests\Smoke.ps1 -Exe build\Release\yeet.exe
 ```
 
-Close any existing Yeet tray instance first. The script only closes the instance
-it starts. Manually check the tray's right-click menu, the Start/Status/Restart/Stop
-dialogs, dismissal by clicking outside the menu, and **Exit Yeet**. Run `yeet stop`
-after manual testing to stop the test service. To check real
-Explorer recovery, restart Windows Explorer in Task Manager while Yeet is running
-and confirm that the icon reappears and the menu still works.
+Close an existing tray instance first. Manually exercise the tray menu against
+your installed runtime and confirm CLI status reflects those actions. Explorer
+restart recovery can be checked manually by restarting Explorer in Task Manager.
 
 ## Source layout and limits
 
-* `src/main.cpp`: Windows entry point and GUI/CLI selection.
-* `src/core/Win32.h`: small move-only resource owners and Win32 error formatting.
-* `src/core/ServiceManager.*`: shared test-service commands and process identity bookkeeping.
-* `src/core/Process.*`: move-only native process abstraction.
-* `src/core/TestService.*`: harmless private child mode within the same executable.
-* `src/cli/Cli.*`: argument parsing and console/redirected output.
-* `src/ui/Tray.*`: hidden window, message loop, tray lifetime, and native menu.
+* `src/core/ServiceManager.*`: shared commands, executable-relative paths,
+  transaction locking, and persistent master identity.
+* `src/core/NginxService.*`: Nginx arguments, config validation, startup
+  observation, PID-file validation, and graceful shutdown.
+* `src/core/Process.*`: generic move-only native process abstraction and bounded
+  waits; no Nginx-specific knowledge.
+* `src/core/Win32.h`: RAII handles and Windows error formatting.
+* `src/cli/Cli.*`: dependency-free argument parsing and output.
+* `src/ui/Tray.*` and `src/main.cpp`: existing native UI and mode selection.
+* `resources/nginx.conf.example`: optional minimal development configuration.
 
-`src/core/Process.*` is the generic, move-only process owner. It starts a child with
-`CreateProcessW`, closes the initial thread handle immediately, retains only the
-process handle, and checks state only when asked. It uses the process object's
-signaled state, so a completed child returning exit code 259 is correctly stopped.
-`stop` requests forced termination and waits up to five seconds. If the wait fails
-or times out, it retains the handle/PID for a later retry. Destruction and `reset`
-close handles without killing children; move operations clear the source PID.
-Callers should supply an absolute executable path and correctly quoted, raw Windows
-arguments. No shell is involved, so shell metacharacters are passed as ordinary text.
+The Phase 3 test service is replaced by Nginx. Stop any old Phase 3 test child
+using the old build before upgrading. No migration or runtime adoption is attempted.
 
-`ServiceManager` persists the test child PID and creation time in
-`%LOCALAPPDATA%\Yeet\test-service.state`. Every command opens that file exclusively,
-holding it through the whole operation (including stop + start for restart).
-Contention returns an understandable error immediately; retry after the other
-command finishes. A later invocation opens the recorded PID and verifies its
-creation time and executable path before any termination. Reused PIDs are safely
-discarded; malformed state or a different executable is rejected. An empty state
-file means stopped. State I/O errors are reported instead of silently losing identity.
-
-Phase 4 intentionally retains responsibility for service-specific graceful
-shutdown, real runtimes, process-tree supervision, and crash recovery. The generic
-fallback stops only the tracked process, not descendants. The state file is local
-bookkeeping rather than a security boundary against its owning user. If Yeet is
-forcibly terminated between launching a child and saving its identity, the child
-can be left untracked; this phase has no resident supervisor. Stop the service
-before moving the executable or deleting its state. No Nginx/PHP/MySQL integration,
-JSON configuration, IPC broker, domain/HTTPS management, installer, or PATH changes
-are included. The 1–3 MB private-memory goal is a design target, not a forced limit.
+There is no resident supervisor, process-tree recovery, or guaranteed crash
+atomicity between launching a child and saving its identity. A crash or storage
+failure in that interval can require manual recovery. Tray commands run
+synchronously and can block the UI for their bounded startup/shutdown waits.
+Future phases can add stronger recovery and readiness checks. PHP, MySQL,
+runtime switching, JSON configuration, domains, hosts edits, HTTPS, installers,
+IPC, and automatic downloads remain outside this phase.
 
 ## License
 
 Yeet uses the [PolyForm Noncommercial License 1.0.0](LICENSE).
-The license text is copied from the
-[official PolyForm repository](https://github.com/polyformproject/polyform-licenses/blob/1.0.0/PolyForm-Noncommercial-1.0.0.md).
-
----
-
-### Yeet
-
-Small. Native. Fast.
-
-```bash
-
-yeet start
-
-```

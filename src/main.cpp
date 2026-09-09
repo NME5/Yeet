@@ -1,6 +1,5 @@
 #include "cli/Cli.h"
 #include "core/ServiceManager.h"
-#include "core/TestService.h"
 #include "core/Win32.h"
 #include "ui/Tray.h"
 
@@ -16,9 +15,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
             const auto error = yeet::win32Error(GetLastError());
             MessageBoxW(nullptr, error.c_str(), L"Yeet: could not read arguments", MB_OK | MB_ICONERROR);
             return 1;
-        }
-        if (argc == 2 && wcscmp(argv[1], L"--yeet-test-service") == 0) {
-            return yeet::runTestService();
         }
         cliMode = argc > 1;
         yeet::ServiceManager services;

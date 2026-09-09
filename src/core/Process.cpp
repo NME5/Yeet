@@ -129,6 +129,24 @@ std::wstring Process::executablePath(DWORD& error) const {
     return path;
 }
 
+bool Process::waitForExit(DWORD timeoutMilliseconds, DWORD& exitCode, DWORD& error) const noexcept {
+    if (!handle_) {
+        error = ERROR_INVALID_HANDLE;
+        return false;
+    }
+    const DWORD wait = WaitForSingleObject(handle_.get(), timeoutMilliseconds);
+    if (wait != WAIT_OBJECT_0) {
+        error = wait == WAIT_TIMEOUT ? ERROR_TIMEOUT : GetLastError();
+        return false;
+    }
+    if (!GetExitCodeProcess(handle_.get(), &exitCode)) {
+        error = GetLastError();
+        return false;
+    }
+    error = ERROR_SUCCESS;
+    return true;
+}
+
 unsigned long long Process::creationTime(DWORD& error) const noexcept {
     FILETIME creation{};
     FILETIME exitTime{};

@@ -36,13 +36,9 @@ struct TestDirectory {
 };
 
 DWORD awaitExit(yeet::Process& process) {
-    yeet::UniqueHandle observer(OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
-        FALSE, process.pid()));
-    require(static_cast<bool>(observer), "open exit observer");
-    require(WaitForSingleObject(observer.get(), 5000) == WAIT_OBJECT_0, "child exited within deadline");
     DWORD code = 0;
-    require(GetExitCodeProcess(observer.get(), &code) != FALSE, "get child exit code");
     DWORD error = 0;
+    require(process.waitForExit(5000, code, error), "child exited within deadline");
     require(!process.isRunning(&error) && error == ERROR_SUCCESS, "completed child is stopped");
     return code;
 }
@@ -90,6 +86,9 @@ int wmain(int argc, wchar_t** argv) {
         require(child.process.pid() == 0, "failed start leaves no PID");
 
         require(child.process.start(directory.executable, L"--wait", directory.path, error), "start");
+        DWORD exitCode = 0;
+        require(!child.process.waitForExit(0, exitCode, error) && error == ERROR_TIMEOUT,
+            "bounded wait retains a running process");
         const DWORD originalPid = child.process.pid();
         const auto creation = child.process.creationTime(error);
         require(creation != 0 && error == 0 && child.process.isRunning(), "running identity");

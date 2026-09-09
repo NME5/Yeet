@@ -1,0 +1,20 @@
+# Minimal local development config. Copy to bin/nginx/conf/nginx.conf manually.
+# Yeet supplies a dedicated pid directive; do not add a pid directive here.
+worker_processes 1;
+error_log logs/yeet-nginx-error.log notice;
+
+events {
+    worker_connections 128;
+}
+
+http {
+    access_log off;
+    server {
+        listen 127.0.0.1:8080;
+        server_name localhost;
+        location / {
+            default_type text/plain;
+            return 200 "Yeet + Nginx is running.\n";
+        }
+    }
+}

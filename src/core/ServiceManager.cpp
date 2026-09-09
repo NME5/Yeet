@@ -3,8 +3,8 @@
 namespace yeet {
 namespace {
 
-constexpr DWORD stateMagic = 0x54334559; // "YE3T", versioned private state
-constexpr DWORD stopTimeoutMilliseconds = 5000;
+constexpr DWORD stateMagic = 0x4E344559; // "YE4N": Nginx master identity
+constexpr DWORD stoppingMagic = 0x53344559; // "YE4S": a graceful stop was attempted
 
 struct StateRecord {
     DWORD magic;
@@ -21,29 +21,21 @@ std::wstring modulePath() {
     return path;
 }
 
-std::wstring localAppDataPath() {
-    const DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", nullptr, 0);
-    if (length == 0) return {};
-    std::wstring path(length, L'\0');
-    const DWORD copied = GetEnvironmentVariableW(L"LOCALAPPDATA", path.data(), length);
-    if (copied == 0 || copied >= length) return {};
-    path.resize(copied);
-    return path;
-}
-
 ServiceResult failure(const std::wstring& action, DWORD error) {
     return {1, std::wstring(action) + L"\n" + win32Error(error)};
 }
 
 } // namespace
 
-ServiceManager::ServiceManager() : executablePath_(modulePath()) {
-    const std::wstring appData = localAppDataPath();
-    if (!appData.empty()) stateFilePath_ = appData + L"\\Yeet\\test-service.state";
-}
+ServiceManager::ServiceManager()
+    : nginx_([] {
+        const auto module = modulePath();
+        if (module.empty()) return std::wstring{};
+        return module.substr(0, module.find_last_of(L'\\')) + L"\\bin\\nginx";
+    }()), stateFilePath_(nginx_.statePath()) {}
 
 UniqueHandle ServiceManager::acquireState(DWORD& error) const {
-    if (stateFilePath_.empty() || executablePath_.empty()) {
+    if (nginx_.directory().empty()) {
         error = ERROR_PATH_NOT_FOUND;
         return UniqueHandle{};
     }
@@ -60,7 +52,7 @@ UniqueHandle ServiceManager::acquireState(DWORD& error) const {
     return state;
 }
 
-bool ServiceManager::clearTestService(HANDLE state, DWORD& error) const noexcept {
+bool ServiceManager::clearService(HANDLE state, DWORD& error) const noexcept {
     if (!SetFilePointerEx(state, {}, nullptr, FILE_BEGIN) ||
         !SetEndOfFile(state) || !FlushFileBuffers(state)) {
         error = GetLastError();
@@ -70,9 +62,10 @@ bool ServiceManager::clearTestService(HANDLE state, DWORD& error) const noexcept
     return true;
 }
 
-bool ServiceManager::loadTestService(HANDLE state, DWORD& error) {
-    testService_.reset();
+bool ServiceManager::loadService(HANDLE state, DWORD& error) {
+    master_.reset();
     expectedCreationTime_ = 0;
+    stopRequested_ = false;
     LARGE_INTEGER size{};
     if (!GetFileSizeEx(state, &size)) {
         error = GetLastError();
@@ -90,40 +83,54 @@ bool ServiceManager::loadTestService(HANDLE state, DWORD& error) {
         error = GetLastError();
         return false;
     }
-    if (bytesRead != sizeof(record) || record.magic != stateMagic ||
+    if (bytesRead != sizeof(record) || (record.magic != stateMagic && record.magic != stoppingMagic) ||
         record.processId == 0 || record.creationTime == 0) {
         error = ERROR_INVALID_DATA; // Fail closed; do not act on malformed identity.
         return false;
     }
-    if (!testService_.open(record.processId, error)) {
-        if (error == ERROR_INVALID_PARAMETER) clearTestService(state, error);
+    stopRequested_ = record.magic == stoppingMagic;
+    if (!master_.open(record.processId, error)) {
+        if (error == ERROR_INVALID_PARAMETER) {
+            if (stopRequested_ && nginx_.pidFileAbsent(error)) clearService(state, error);
+            else error = ERROR_PROCESS_ABORTED;
+        }
         return false;
     }
-    const auto creation = testService_.creationTime(error);
+    const auto creation = master_.creationTime(error);
     if (error != ERROR_SUCCESS) return false;
     if (creation != record.creationTime) {
-        testService_.reset(); // PID was reused. Never terminate its new owner.
-        clearTestService(state, error);
+        master_.reset(); // PID was reused. Never terminate its new owner.
+        error = ERROR_PROCESS_ABORTED;
         return false;
     }
-    if (!testService_.isRunning(&error)) {
-        testService_.reset();
-        if (error == ERROR_SUCCESS) clearTestService(state, error);
+    if (!master_.isRunning(&error)) {
+        if (error == ERROR_SUCCESS && stopRequested_) {
+            DWORD code = 0;
+            std::wstring cleanup;
+            if (master_.waitForExit(0, code, error) && code == 0 &&
+                nginx_.removePid(record.processId, cleanup)) {
+                master_.reset();
+                clearService(state, error);
+                return false;
+            }
+        }
+        master_.reset();
+        if (error == ERROR_SUCCESS) error = ERROR_PROCESS_ABORTED;
         return false;
     }
-    const auto image = testService_.executablePath(error);
+    const auto image = master_.executablePath(error);
     if (error != ERROR_SUCCESS) return false;
-    if (CompareStringOrdinal(image.c_str(), -1, executablePath_.c_str(), -1, TRUE) != CSTR_EQUAL) {
-        testService_.reset();
-        error = ERROR_INVALID_DATA; // This service must be a child of this Yeet executable.
+    if (CompareStringOrdinal(image.c_str(), -1, nginx_.executable().c_str(), -1, TRUE) != CSTR_EQUAL) {
+        master_.reset();
+        error = ERROR_INVALID_DATA; // Never adopt a process belonging to a different runtime.
         return false;
     }
     expectedCreationTime_ = creation;
     return true;
 }
 
-bool ServiceManager::saveTestService(HANDLE state, DWORD& error) const {
-    const StateRecord record{stateMagic, testService_.pid(), expectedCreationTime_};
+bool ServiceManager::saveService(HANDLE state, DWORD& error) const {
+    const StateRecord record{stopRequested_ ? stoppingMagic : stateMagic, master_.pid(), expectedCreationTime_};
     if (!SetFilePointerEx(state, {}, nullptr, FILE_BEGIN)) {
         error = GetLastError();
         return false;
@@ -146,47 +153,79 @@ bool ServiceManager::saveTestService(HANDLE state, DWORD& error) const {
 }
 
 ServiceResult ServiceManager::execute(Operation operation) {
-    DWORD error = ERROR_SUCCESS;
+    if (nginx_.directory().empty()) return failure(L"Could not resolve the Yeet executable directory.", ERROR_PATH_NOT_FOUND);
+    // A missing distribution has no state to lock. Read-only status and a no-op
+    // stop remain useful on a fresh install, while start reports the exact path.
+    const DWORD attributes = GetFileAttributesW(nginx_.directory().c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES) {
+        const DWORD error = GetLastError();
+        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) {
+            if (operation == Operation::Status)
+                return {0, L"nginx  stopped (not installed: " + nginx_.executable() + L")"};
+            if (operation == Operation::Stop) return {0, L"nginx is already stopped (not installed)."};
+        }
+        return failure(L"Nginx directory is unavailable: " + nginx_.directory() +
+            L"\nPlace a complete Windows distribution in bin\\nginx beside yeet.exe.", error);
+    }
+    DWORD error = 0;
     auto state = acquireState(error);
-    if (!state) return failure(L"Could not access test-service state (another command may be active).", error);
-    const bool running = loadTestService(state.get(), error);
-    if (error != ERROR_SUCCESS) return failure(L"Failed to validate test-service state.", error);
-    if (operation == Operation::Status) {
-        return {0, running ? L"test-service  running  PID " + std::to_wstring(testService_.pid())
-                           : L"test-service  stopped"};
+    if (!state) return failure(L"Could not access Nginx state (another command may be active).", error);
+    const bool running = loadService(state.get(), error);
+    if (error != ERROR_SUCCESS) {
+        const auto reason = error == ERROR_PROCESS_ABORTED ?
+            L"The recorded Nginx master exited unexpectedly. Identity retained; inspect logs and any remaining workers before recovery." :
+            L"Failed to validate Nginx master identity.";
+        return failure(nginx_.diagnostic(reason), error);
     }
+    if (operation == Operation::Status)
+        return {0, running ? std::wstring(stopRequested_ ? L"nginx  stopping  PID " : L"nginx  running  PID ") +
+            std::to_wstring(master_.pid()) : L"nginx  stopped"};
     if (operation == Operation::Start && running)
-        return {1, L"test-service is already running (PID " + std::to_wstring(testService_.pid()) + L")."};
+        return {1, L"nginx is already running (PID " + std::to_wstring(master_.pid()) + L")."};
 
+    std::wstring message;
     if (operation == Operation::Stop || operation == Operation::Restart) {
-        if (!testService_.stop(stopTimeoutMilliseconds, error))
-            return failure(L"Failed to stop test-service; its identity has been retained.", error);
-        if (!clearTestService(state.get(), error))
-            return failure(L"Process stopped, but its state could not be cleared.", error);
+        if (running) {
+            stopRequested_ = true;
+            if (!saveService(state.get(), error)) return failure(L"Could not record the shutdown request.", error);
+            if (!nginx_.stop(master_, message)) return {1, std::move(message)};
+        }
+        if (!clearService(state.get(), error))
+            return failure(L"Nginx stopped, but its state could not be cleared.", error);
         if (operation == Operation::Stop)
-            return {0, running ? L"test-service stopped." : L"test-service is already stopped."};
+            return {0, running ? L"nginx stopped gracefully." : L"nginx is already stopped."};
     }
-
-    if (!testService_.start(executablePath_, L"--yeet-test-service", L"", error))
-        return failure(L"Failed to start test-service.", error);
-    expectedCreationTime_ = testService_.creationTime(error);
-    if (error == ERROR_SUCCESS && !testService_.isRunning(&error) && error == ERROR_SUCCESS)
-        error = ERROR_PROCESS_ABORTED;
-    if (error == ERROR_SUCCESS && saveTestService(state.get(), error))
-        return {0, L"test-service started (PID " + std::to_wstring(testService_.pid()) + L")."};
-
-    const DWORD startupError = error;
-    DWORD cleanupError = ERROR_SUCCESS;
-    if (!testService_.stop(stopTimeoutMilliseconds, cleanupError)) {
-        // Keep whatever identity can be persisted if the bounded rollback fails.
-        DWORD saveError = ERROR_SUCCESS;
-        saveTestService(state.get(), saveError);
-        return failure(L"Startup failed; could not stop child PID " +
-            std::to_wstring(testService_.pid()) + L".", cleanupError);
+    stopRequested_ = false;
+    if (!nginx_.prepareStart(message)) return {1, std::move(message)};
+    if (!master_.start(nginx_.executable(), NginxService::arguments(), nginx_.directory(), error))
+        return failure(L"Failed to start Nginx: " + nginx_.executable(), error);
+    expectedCreationTime_ = master_.creationTime(error);
+    if (error != ERROR_SUCCESS || !saveService(state.get(), error)) {
+        const DWORD saveError = error;
+        // The live handle still identifies this child. Try nginx's own shutdown;
+        // never kill just a master and leave untracked workers behind.
+        std::wstring cleanup;
+        if (!nginx_.stop(master_, cleanup)) {
+            return {1, failure(L"Could not save Nginx identity for PID " +
+                std::to_wstring(master_.pid()), saveError).message + L"\n" + cleanup};
+        }
+        DWORD ignored = 0;
+        clearService(state.get(), ignored);
+        return failure(L"Could not save Nginx identity; the child was stopped.", saveError);
     }
-    if (!clearTestService(state.get(), cleanupError))
-        return failure(L"Startup failed and the child was stopped, but state cleanup failed.", cleanupError);
-    return failure(L"Failed to start or save test-service.", startupError);
+    if (!nginx_.verifyStarted(master_, message)) {
+        // An exited launch is not a successfully started service. A still-live
+        // unready master is kept recorded so a later command cannot duplicate it.
+        if (!master_.isRunning(&error) && error == ERROR_SUCCESS) {
+            std::wstring cleanup;
+            if (!nginx_.removePid(master_.pid(), cleanup)) message += L"\n" + cleanup;
+            else if (!clearService(state.get(), error))
+                message += L"\n" + failure(L"Could not clear startup state.", error).message;
+            master_.reset();
+        }
+        return {1, std::move(message)};
+    }
+    return {0, L"nginx started (PID " + std::to_wstring(master_.pid()) + L")."};
 }
 
 ServiceResult ServiceManager::startAll() { return execute(Operation::Start); }
