@@ -1,8 +1,11 @@
 #include "Process.h"
 
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <type_traits>
 
 namespace {
@@ -31,6 +34,8 @@ struct TestDirectory {
     }
     ~TestDirectory() {
         DeleteFileW(executable.c_str());
+        DeleteFileW((path + L"\\stdout.log").c_str());
+        DeleteFileW((path + L"\\stderr.log").c_str());
         RemoveDirectoryW(path.c_str());
     }
 };
@@ -51,6 +56,18 @@ int wmain(int argc, wchar_t** argv) {
         return 0;
     }
     if (argc == 2 && std::wstring_view(argv[1]) == L"--exit259") return 259;
+    if (argc == 2 && std::wstring_view(argv[1]) == L"--probeenv") {
+        wchar_t value[128]{};
+        const DWORD length = GetEnvironmentVariableW(L"YEET_TEST_VALUE", value, static_cast<DWORD>(std::size(value)));
+        wchar_t systemRoot[32768]{};
+        const DWORD rootLength = GetEnvironmentVariableW(L"SystemRoot", systemRoot, static_cast<DWORD>(std::size(systemRoot)));
+        constexpr char output[] = "stdout captured";
+        constexpr char errors[] = "stderr captured";
+        DWORD written = 0;
+        const bool outOk = WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), output, sizeof(output) - 1, &written, nullptr) && written == sizeof(output) - 1;
+        const bool errOk = WriteFile(GetStdHandle(STD_ERROR_HANDLE), errors, sizeof(errors) - 1, &written, nullptr) && written == sizeof(errors) - 1;
+        return length == 9 && std::wstring_view(value) == L"from Yeet" && rootLength > 0 && outOk && errOk ? 0 : 12;
+    }
     if (argc > 1 && std::wstring_view(argv[1]) == L"--probe") {
         wchar_t directory[32768]{};
         if (!GetCurrentDirectoryW(32768, directory)) return 10;
@@ -127,6 +144,48 @@ int wmain(int argc, wchar_t** argv) {
         require(awaitExit(child.process) == 0, "Unicode/spaces path, argv, working directory and no console");
         child.process.reset();
 
+        const auto stdoutPath = directory.path + L"\\stdout.log";
+        const auto stderrPath = directory.path + L"\\stderr.log";
+        require(child.process.start(directory.executable, L"--probeenv", directory.path, error, nullptr,
+            stdoutPath, stderrPath, {L"YEET_TEST_VALUE=from Yeet"}), "start with explicit environment and output logs");
+        require(awaitExit(child.process) == 0, "environment override and Windows environment inheritance");
+        std::ifstream stdoutFile(stdoutPath, std::ios::binary);
+        std::ifstream stderrFile(stderrPath, std::ios::binary);
+        const std::string stdoutText((std::istreambuf_iterator<char>(stdoutFile)), {});
+        const std::string stderrText((std::istreambuf_iterator<char>(stderrFile)), {});
+        require(stdoutText == "stdout captured" && stderrText == "stderr captured", "restricted stdout/stderr handle inheritance");
+        child.process.reset();
+
+        yeet::UniqueHandle job(CreateJobObjectW(nullptr, nullptr));
+        require(static_cast<bool>(job), "create crash-cleanup job");
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        require(SetInformationJobObject(job.get(), JobObjectExtendedLimitInformation, &limits, sizeof(limits)) != FALSE,
+            "enable kill-on-close job limit");
+        Child crashGuard;
+        require(crashGuard.process.start(directory.executable, L"--wait", directory.path, error, job.get()),
+            "assign suspended child to crash-cleanup job");
+        job.reset();
+        DWORD killedCode = 0;
+        require(crashGuard.process.waitForExit(5000, killedCode, error), "closing the last job handle terminates its child");
+        crashGuard.process.reset();
+
+        const auto sharedJobName = L"Local\\Yeet.ProcessTest." + std::to_wstring(GetCurrentProcessId());
+        yeet::UniqueHandle firstJob(CreateJobObjectW(nullptr, sharedJobName.c_str()));
+        require(static_cast<bool>(firstJob), "create named shared job");
+        Child sharedChild;
+        require(sharedChild.process.start(directory.executable, L"--wait", directory.path, error, firstJob.get()),
+            "assign child to named shared job");
+        firstJob.reset();
+        yeet::UniqueHandle reopenedJob(CreateJobObjectW(nullptr, sharedJobName.c_str()));
+        require(static_cast<bool>(reopenedJob), "reopen named job while its child remains active");
+        BOOL stillAssigned = FALSE;
+        require(IsProcessInJob(sharedChild.process.nativeHandle(), reopenedJob.get(), &stillAssigned) != FALSE && !stillAssigned,
+            "a later CLI command does not mistake a new empty job for the prior command's job");
+        require(sharedChild.process.isRunning(), "closing a non-kill-on-close command job preserves its service child");
+        require(sharedChild.process.stop(5000, error), "exact process identity can stop a child after its command job closes");
+        sharedChild.process.reset();
+
         DWORD before = 0;
         require(GetProcessHandleCount(GetCurrentProcess(), &before) != FALSE, "initial handle count");
         for (int iteration = 0; iteration < 40; ++iteration) {
@@ -137,7 +196,7 @@ int wmain(int argc, wchar_t** argv) {
         DWORD after = 0;
         require(GetProcessHandleCount(GetCurrentProcess(), &after) != FALSE, "final handle count");
         require(after == before, "process/thread handles leaked across 40 cycles");
-        std::cout << "PASS process lifecycle, identity, moves, early/external exits, argv and working directory\n"
+        std::cout << "PASS process lifecycle, identity, moves, environment, logs, Job Object and CLI persistence\n"
                   << "PASS 40 start/stop cycles: handle count " << before << " -> " << after << "\n";
         return 0;
     } catch (const std::exception& error) {

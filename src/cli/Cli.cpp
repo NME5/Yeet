@@ -80,12 +80,13 @@ int runCli(int argc, wchar_t* const* argv, ServiceManager* services) {
             result = {2, L"This command does not accept a service name. Use yeet --help for usage."};
         } else if (command == L"--help" || command == L"-h") {
             result = {0,
-                L"Usage: yeet [command [nginx|php]]\n\n"
+                L"Usage: yeet [command [service]]\n\n"
                 L"  (no command)  Launch the notification-area application\n"
-                L"  start         Start PHP, then Nginx\n"
-                L"  stop          Stop Nginx, then PHP\n"
-                L"  restart       Stop the stack, then start it\n"
+                L"  start         Start configured services\n"
+                L"  stop          Stop configured services\n"
+                L"  restart       Restart configured services\n"
                 L"  status        Show each configured service and PID\n"
+                L"  <command> <service>  Control one installed service\n"
                 L"  --help, -h    Show this help\n"
                 L"  --version     Show version\n\n"
                 L"Exit codes: 0 success, 1 runtime/output failure, 2 invalid arguments."};

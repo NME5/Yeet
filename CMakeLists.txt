@@ -1,15 +1,23 @@
 cmake_minimum_required(VERSION 3.24)
 project(Yeet VERSION 0.6.0 LANGUAGES CXX)
+enable_language(RC)
 
 if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR "Yeet requires MSVC targeting x64 Windows.")
 endif()
 
 add_executable(yeet WIN32
+    resources/yeet.rc
     src/main.cpp
     src/cli/Cli.cpp
     src/core/Process.cpp
+    src/core/Log.cpp
+    src/core/PortChecker.cpp
+    src/core/FileWatcher.cpp
+    src/core/ConfigManager.cpp
     src/core/Config.cpp
+    src/core/ServiceRegistry.cpp
+    src/core/DatabaseService.cpp
     src/core/NginxService.cpp
     src/core/ServiceManager.cpp
     src/core/ServiceRuntime.cpp
@@ -26,8 +34,36 @@ target_compile_definitions(yeet PRIVATE
     _WIN32_WINNT=0x0A00 WINVER=0x0A00
     YEET_VERSION=L"${PROJECT_VERSION}"
 )
-target_compile_options(yeet PRIVATE /W4 /permissive- /utf-8 /EHsc)
-target_link_libraries(yeet PRIVATE user32 shell32 iphlpapi ws2_32)
+target_compile_options(yeet PRIVATE /W4 /permissive- /utf-8 /EHsc
+    $<$<CONFIG:Release>:/O2;/GL>)
+target_link_options(yeet PRIVATE $<$<CONFIG:Release>:/LTCG>)
+target_link_libraries(yeet PRIVATE user32 shell32 advapi32 iphlpapi ws2_32)
+add_executable(yeet_hosts_helper WIN32 src/hosts_helper.cpp)
+set_target_properties(yeet_hosts_helper PROPERTIES
+    OUTPUT_NAME "yeet-hosts-helper"
+    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+)
+target_compile_features(yeet_hosts_helper PRIVATE cxx_std_20)
+target_compile_definitions(yeet_hosts_helper PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 WINVER=0x0A00)
+target_compile_options(yeet_hosts_helper PRIVATE /W4 /permissive- /utf-8 /EHsc)
+target_link_options(yeet_hosts_helper PRIVATE "/MANIFESTUAC:level='requireAdministrator' uiAccess='false'")
+target_link_libraries(yeet_hosts_helper PRIVATE user32 shell32)
+add_custom_command(TARGET yeet POST_BUILD
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:yeet>/config/templates"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/yeet.ini" "$<TARGET_FILE_DIR:yeet>/yeet.ini"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/config/templates/site.conf.tpl"
+        "$<TARGET_FILE_DIR:yeet>/config/templates/site.conf.tpl"
+    VERBATIM
+)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/bin")
+    add_custom_command(TARGET yeet POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E copy_directory
+            "${CMAKE_CURRENT_SOURCE_DIR}/bin" "$<TARGET_FILE_DIR:yeet>/bin"
+        VERBATIM
+    )
+endif()
 
 include(CTest)
 if(BUILD_TESTING)

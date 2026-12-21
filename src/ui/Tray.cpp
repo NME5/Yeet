@@ -1,16 +1,30 @@
 #include "Tray.h"
+#include "../core/ConfigManager.h"
+#include "../core/Log.h"
 
 #include <cwchar>
+#include <filesystem>
 
 namespace yeet {
 namespace {
 constexpr wchar_t windowClassName[] = L"Yeet.TrayWindow";
 constexpr UINT trayMessage = WM_APP + 1;
+constexpr UINT siteChangedMessage = WM_APP + 2;
+constexpr UINT serviceExitMessage = WM_APP + 3;
 constexpr UINT startCommand = 1001;
 constexpr UINT stopCommand = 1002;
 constexpr UINT statusCommand = 1003;
 constexpr UINT exitCommand = 1004;
 constexpr UINT restartCommand = 1005;
+constexpr UINT openWwwCommand = 1006;
+constexpr UINT updateHostsCommand = 1007;
+constexpr UINT quickSiteCommand = 2000;
+constexpr UINT serviceActionCommand = 3000;
+constexpr UINT versionActionCommand = 10000;
+constexpr UINT rescanCommand = 1008;
+constexpr UINT openConfigCommand = 1009;
+constexpr UINT openLogsCommand = 1010;
+constexpr UINT openHostsCommand = 1011;
 
 void reportError(HWND window, const wchar_t* operation, DWORD code) {
     const std::wstring text = std::wstring(operation) + L"\n\n" + win32Error(code);
@@ -34,7 +48,11 @@ int Tray::run() {
         reportError(nullptr, L"Could not create the Yeet instance mutex.", mutexError);
         return 1;
     }
-    if (mutexError == ERROR_ALREADY_EXISTS) return 0;
+    if (mutexError == ERROR_ALREADY_EXISTS) {
+        const HWND existing = FindWindowW(windowClassName, L"Yeet");
+        if (existing) PostMessageW(existing, trayMessage, 1, MAKELPARAM(WM_CONTEXTMENU, 1));
+        return 0;
+    }
 
     taskbarCreated_ = RegisterWindowMessageW(L"TaskbarCreated");
     if (!taskbarCreated_) {
@@ -58,6 +76,7 @@ int Tray::run() {
         reportError(nullptr, L"Could not create the Yeet message window.", GetLastError());
         return 1;
     }
+    services_.setNotificationWindow(window_);
     icon_.cbSize = sizeof(icon_);
     icon_.hWnd = window_;
     icon_.uID = 1;
@@ -70,6 +89,18 @@ int Tray::run() {
     }
     wcscpy_s(icon_.szTip, L"Yeet - local development tools");
     if (!addIcon()) return 1;
+    wchar_t module[32768]{};
+    const DWORD moduleLength = GetModuleFileNameW(nullptr, module, static_cast<DWORD>(std::size(module)));
+    if (moduleLength && moduleLength < std::size(module)) {
+        const auto appDirectory = std::filesystem::path(std::wstring_view(module, moduleLength)).parent_path();
+        std::error_code ignored;
+        std::filesystem::create_directories(appDirectory / L"www", ignored);
+        ConfigManager::rescan(appDirectory, services_.settings().httpPort,
+            services_.settings().fastcgiPort, services_.settings().tld);
+        DWORD watchError = 0;
+        watcher_.start(appDirectory / L"www", [window = window_] { PostMessageW(window, siteChangedMessage, 0, 0); }, watchError);
+    }
+    if (services_.settings().autoStart) showResult(window_, services_.startAll());
 
     MSG message{};
     for (;;) {
@@ -117,16 +148,92 @@ void Tray::showResult(HWND window, ServiceResult result) const {
 
 void Tray::showMenu(HWND window) {
     UniqueMenu menu(CreatePopupMenu());
+    wchar_t module[32768]{};
+    const DWORD moduleLength = GetModuleFileNameW(nullptr, module, static_cast<DWORD>(std::size(module)));
+    std::vector<ProjectSite> sites;
+    const auto appDirectory = moduleLength && moduleLength < std::size(module)
+        ? std::filesystem::path(std::wstring_view(module, moduleLength)).parent_path() : std::filesystem::path{};
+    if (!appDirectory.empty()) sites = ConfigManager::rescan(appDirectory, services_.settings().httpPort,
+        services_.settings().fastcgiPort, services_.settings().tld);
+    UniqueMenu quickSites(CreatePopupMenu());
+    if (quickSites && sites.empty()) AppendMenuW(quickSites.get(), MF_STRING | MF_GRAYED, 0, L"No project folders detected");
+    for (size_t index = 0; quickSites && index < sites.size() && index < 500; ++index)
+        AppendMenuW(quickSites.get(), MF_STRING, quickSiteCommand + static_cast<UINT>(index), sites[index].domain.c_str());
+    struct Action { UINT id; Operation operation; std::wstring service; };
+    std::vector<Action> actions;
+    UniqueMenu serviceMenu(CreatePopupMenu());
+    UINT nextAction = serviceActionCommand;
+    for (const auto& name : services_.serviceNames()) {
+        const auto status = services_.command(Operation::Status, name);
+        const bool running = status.message.find(L" PID ") != std::wstring::npos;
+        AppendMenuW(serviceMenu.get(), MF_STRING | MF_GRAYED | (running ? MF_CHECKED : MF_UNCHECKED), 0,
+            (name + (running ? L"  ✓ running" : L"  stopped")).c_str());
+        for (const auto [operation, label] : {std::pair{Operation::Start,L"Start"}, {Operation::Stop,L"Stop"},
+            {Operation::Restart,L"Restart"}, {Operation::Status,L"Status"}}) {
+            const UINT id = nextAction++;
+            AppendMenuW(serviceMenu.get(), MF_STRING, id, (std::wstring(label) + L" " + name).c_str());
+            actions.push_back({id, operation, name});
+        }
+        AppendMenuW(serviceMenu.get(), MF_SEPARATOR, 0, nullptr);
+    }
+    struct VersionChoice { UINT id; std::wstring service, version; };
+    std::vector<VersionChoice> versions;
+    UniqueMenu phpVersionMenu(CreatePopupMenu());
+    UniqueMenu databaseVersionMenu(CreatePopupMenu());
+    UniqueMenu nginxVersionMenu(CreatePopupMenu());
+    UINT nextVersion = versionActionCommand;
+    const auto appendVersions = [&](HMENU target, const std::vector<const wchar_t*>& names, const wchar_t* emptyLabel) {
+        bool found = false;
+        for (const auto* name : names) {
+            const auto available = services_.availableVersions(name);
+            if (available.empty()) continue;
+            if (found) AppendMenuW(target, MF_SEPARATOR, 0, nullptr);
+            found = true;
+            for (const auto& version : available) {
+                if (nextVersion >= versionActionCommand + 5000) break;
+                const auto active = services_.settings().activeVersions.find(name);
+                const bool selected = active != services_.settings().activeVersions.end() && active->second == version.version;
+                const UINT id = nextVersion++;
+                const std::wstring label = version.version == L"default" ? std::wstring(name) + L" (flat install)" : std::wstring(name) + L" " + version.version;
+                AppendMenuW(target, MF_STRING | (selected ? MF_CHECKED : MF_UNCHECKED), id, label.c_str());
+                versions.push_back({id, name, version.version});
+            }
+        }
+        if (!found) AppendMenuW(target, MF_STRING | MF_GRAYED, 0, emptyLabel);
+    };
+    appendVersions(phpVersionMenu.get(), {L"php"}, L"No PHP runtime found");
+    appendVersions(databaseVersionMenu.get(), {L"mysql", L"mariadb", L"postgresql"}, L"No database runtimes found");
+    appendVersions(nginxVersionMenu.get(), {L"nginx"}, L"No Nginx runtime found");
+    UniqueMenu toolsMenu(CreatePopupMenu());
+    AppendMenuW(toolsMenu.get(), MF_STRING, rescanCommand, L"Rescan runtimes and www");
+    const auto hostsLabel = L"Update ." + services_.settings().tld + L" Hosts (Administrator)";
+    AppendMenuW(toolsMenu.get(), MF_STRING, updateHostsCommand, hostsLabel.c_str());
+    AppendMenuW(toolsMenu.get(), MF_STRING, openHostsCommand, L"Open Windows hosts file");
+    AppendMenuW(toolsMenu.get(), MF_STRING, openConfigCommand, L"Open Yeet Config");
+    AppendMenuW(toolsMenu.get(), MF_STRING, openLogsCommand, L"Open Logs Folder");
     if (!menu ||
         !AppendMenuW(menu.get(), MF_STRING, startCommand, L"Start Services") ||
         !AppendMenuW(menu.get(), MF_STRING, stopCommand, L"Stop Services") ||
         !AppendMenuW(menu.get(), MF_STRING, restartCommand, L"Restart Services") ||
         !AppendMenuW(menu.get(), MF_STRING, statusCommand, L"Status") ||
+        !AppendMenuW(menu.get(), MF_STRING, openWwwCommand, L"Open www Folder") ||
+        !AppendMenuW(menu.get(), MF_POPUP, reinterpret_cast<UINT_PTR>(serviceMenu.get()), L"Individual Services") ||
+        !AppendMenuW(menu.get(), MF_POPUP, reinterpret_cast<UINT_PTR>(phpVersionMenu.get()), L"PHP Version") ||
+        !AppendMenuW(menu.get(), MF_POPUP, reinterpret_cast<UINT_PTR>(databaseVersionMenu.get()), L"Database") ||
+        !AppendMenuW(menu.get(), MF_POPUP, reinterpret_cast<UINT_PTR>(nginxVersionMenu.get()), L"Nginx Version") ||
+        !AppendMenuW(menu.get(), MF_POPUP, reinterpret_cast<UINT_PTR>(toolsMenu.get()), L"Tools") ||
+        !AppendMenuW(menu.get(), MF_POPUP, reinterpret_cast<UINT_PTR>(quickSites.get()), L"Quick Sites") ||
         !AppendMenuW(menu.get(), MF_SEPARATOR, 0, nullptr) ||
         !AppendMenuW(menu.get(), MF_STRING, exitCommand, L"Exit Yeet")) {
         reportError(window, L"Could not create the Yeet menu.", GetLastError());
         return;
     }
+    serviceMenu.release();
+    phpVersionMenu.release();
+    databaseVersionMenu.release();
+    nginxVersionMenu.release();
+    toolsMenu.release();
+    quickSites.release();
     POINT position{};
     if (!GetCursorPos(&position)) {
         reportError(window, L"Could not locate the notification menu.", GetLastError());
@@ -142,8 +249,69 @@ void Tray::showMenu(HWND window) {
     case stopCommand: showResult(window, services_.stopAll()); break;
     case restartCommand: showResult(window, services_.restartAll()); break;
     case statusCommand: showResult(window, services_.status()); break;
-    case exitCommand: DestroyWindow(window); break;
+    case openWwwCommand: {
+        wchar_t currentModule[32768]{};
+        const DWORD length = GetModuleFileNameW(nullptr, currentModule, static_cast<DWORD>(std::size(currentModule)));
+        if (!length || length >= std::size(currentModule)) { reportError(window, L"Could not locate the www folder.", GetLastError()); break; }
+        const auto folder = (std::filesystem::path(std::wstring_view(currentModule, length)).parent_path() / L"www").wstring();
+        if (reinterpret_cast<INT_PTR>(ShellExecuteW(window, L"open", folder.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) <= 32)
+            MessageBoxW(window, (L"Could not open " + folder).c_str(), L"Yeet", MB_OK | MB_ICONWARNING);
+        break;
+    }
+    case updateHostsCommand: {
+        std::wstring message;
+        const bool ok = ConfigManager::updateHosts(sites, message);
+        showResult(window, {ok ? 0 : 1, std::move(message)});
+        break;
+    }
+    case rescanCommand: {
+        const auto registry = services_.rescan();
+        if (registry.exitCode) { showResult(window, registry); break; }
+        if (!appDirectory.empty()) ConfigManager::rescan(appDirectory, services_.settings().httpPort,
+            services_.settings().fastcgiPort, services_.settings().tld);
+        const auto reload = services_.reloadNginx();
+        showResult(window, {reload.exitCode, registry.message + L"\n" + reload.message});
+        break;
+    }
+    case openConfigCommand:
+    case openLogsCommand: {
+        const auto path = appDirectory / (command == openConfigCommand ? L"yeet.ini" : L"logs");
+        if (reinterpret_cast<INT_PTR>(ShellExecuteW(window, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) <= 32)
+            MessageBoxW(window, (L"Could not open " + path.wstring()).c_str(), L"Yeet", MB_OK | MB_ICONWARNING);
+        break;
+    }
+    case openHostsCommand: {
+        wchar_t windows[MAX_PATH]{};
+        const UINT length = GetWindowsDirectoryW(windows, static_cast<UINT>(std::size(windows)));
+        if (!length || length >= std::size(windows)) { reportError(window, L"Could not locate the Windows hosts file.", GetLastError()); break; }
+        const auto path = (std::filesystem::path(windows) / L"System32/drivers/etc/hosts").wstring();
+        if (reinterpret_cast<INT_PTR>(ShellExecuteW(window, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) <= 32)
+            MessageBoxW(window, (L"Could not open " + path).c_str(), L"Yeet", MB_OK | MB_ICONWARNING);
+        break;
+    }
+    case exitCommand: {
+        const auto stopped = services_.shutdown();
+        if (stopped.exitCode == 2) { showResult(window, stopped); break; }
+        servicesStopped_ = true;
+        if (stopped.exitCode) showResult(window, stopped);
+        DestroyWindow(window);
+        break;
+    }
     default: break; // Menu dismissed.
+    }
+    for (const auto& action : actions) if (command == action.id) {
+        showResult(window, services_.command(action.operation, action.service));
+        break;
+    }
+    for (const auto& version : versions) if (command == version.id) {
+        showResult(window, services_.switchVersion(version.service, version.version));
+        break;
+    }
+    if (command >= quickSiteCommand && command < quickSiteCommand + sites.size()) {
+        const auto& site = sites[command - quickSiteCommand];
+        const auto url = L"http://" + site.domain + L":" + std::to_wstring(services_.settings().httpPort) + L"/";
+        if (reinterpret_cast<INT_PTR>(ShellExecuteW(window, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) <= 32)
+            MessageBoxW(window, L"Could not open the local project URL.", L"Yeet", MB_OK | MB_ICONWARNING);
     }
 }
 
@@ -156,6 +324,36 @@ LRESULT Tray::handleMessage(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         }
         return 0;
     }
+    if (message == siteChangedMessage) {
+        wchar_t currentModule[32768]{};
+        const DWORD length = GetModuleFileNameW(nullptr, currentModule, static_cast<DWORD>(std::size(currentModule)));
+        if (length && length < std::size(currentModule)) {
+            const auto appDirectory = std::filesystem::path(std::wstring_view(currentModule, length)).parent_path();
+            const auto sites = ConfigManager::rescan(appDirectory, services_.settings().httpPort,
+                services_.settings().fastcgiPort, services_.settings().tld);
+            logEvent(L"www project discovery completed");
+            const auto reload = services_.reloadNginx();
+            icon_.uFlags = NIF_INFO;
+            wcscpy_s(icon_.szInfoTitle, L"Yeet sites updated");
+            const std::wstring notice = std::to_wstring(sites.size()) + L" local projects found. " +
+                (reload.exitCode == 0 ? L"Nginx reloaded." : L"Start Nginx or check the generated site config.");
+            wcsncpy_s(icon_.szInfo, notice.c_str(), _TRUNCATE);
+            icon_.dwInfoFlags = NIIF_INFO;
+            Shell_NotifyIconW(NIM_MODIFY, &icon_);
+            icon_.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
+        }
+        return 0;
+    }
+    if (message == serviceExitMessage) {
+        logEvent(L"managed service process exited");
+        icon_.uFlags = NIF_INFO;
+        wcscpy_s(icon_.szInfoTitle, L"Yeet service stopped");
+        wcscpy_s(icon_.szInfo, L"A managed process exited. Open Status to inspect the service.");
+        icon_.dwInfoFlags = NIIF_WARNING;
+        Shell_NotifyIconW(NIM_MODIFY, &icon_);
+        icon_.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
+        return 0;
+    }
     switch (message) {
     case trayMessage:
         if (HIWORD(lParam) != icon_.uID) return 0;
@@ -164,14 +362,30 @@ LRESULT Tray::handleMessage(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             showResult(window, services_.status());
         return 0;
     case WM_CLOSE:
+        if (!servicesStopped_) {
+            const auto stopped = services_.shutdown();
+            if (stopped.exitCode == 2) { showResult(window, stopped); return 0; }
+            servicesStopped_ = true;
+        }
         DestroyWindow(window);
         return 0;
     case WM_QUERYENDSESSION:
         return TRUE;
     case WM_ENDSESSION:
-        if (wParam) DestroyWindow(window);
+        if (wParam) {
+            const auto stopped = services_.shutdown();
+            servicesStopped_ = true;
+            if (stopped.exitCode) logEvent(L"session ended while service shutdown was incomplete");
+            DestroyWindow(window);
+        }
         return 0;
     case WM_DESTROY:
+        watcher_.stop();
+        if (!servicesStopped_) {
+            const auto stopped = services_.shutdown();
+            servicesStopped_ = true;
+            if (stopped.exitCode) logEvent(L"tray exited with one or more services still active");
+        }
         removeIcon();
         PostQuitMessage(0);
         return 0;

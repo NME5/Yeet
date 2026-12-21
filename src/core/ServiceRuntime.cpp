@@ -1,11 +1,14 @@
 #include "ServiceRuntime.h"
 #include "PhpService.h"
+#include "PortChecker.h"
+#include "DatabaseService.h"
 
 namespace yeet {
 namespace {
 
 constexpr DWORD stateMagic = 0x4E344559; // "YE4N": Nginx master identity
 constexpr DWORD stoppingMagic = 0x53344559; // "YE4S": a graceful stop was attempted
+constexpr UINT serviceExitMessage = WM_APP + 3;
 
 struct StateRecord {
     DWORD magic;
@@ -20,10 +23,53 @@ ServiceResult failure(const std::wstring& action, DWORD error) {
 
 } // namespace
 
-ServiceRuntime::ServiceRuntime(const ServiceConfig& config)
+ServiceRuntime::~ServiceRuntime() {
+    if (processWait_) UnregisterWaitEx(processWait_, INVALID_HANDLE_VALUE);
+}
+
+void ServiceRuntime::setNotificationWindow(HWND window) noexcept {
+    notificationWindow_ = window;
+    refreshProcessWait();
+}
+
+void CALLBACK ServiceRuntime::processExited(void* context, BOOLEAN) noexcept {
+    auto* runtime = static_cast<ServiceRuntime*>(context);
+    if (runtime->notificationWindow_ && !runtime->expectedExit_.load(std::memory_order_acquire)) {
+        PostMessageW(runtime->notificationWindow_, serviceExitMessage, 0, 0);
+    }
+}
+
+void ServiceRuntime::refreshProcessWait() noexcept {
+    if (processWait_) {
+        UnregisterWaitEx(processWait_, INVALID_HANDLE_VALUE);
+        processWait_ = nullptr;
+    }
+    if (!notificationWindow_ || !master_.isRunning() || !master_.nativeHandle()) {
+        return;
+    }
+    if (!RegisterWaitForSingleObject(&processWait_, master_.nativeHandle(), processExited, this,
+        INFINITE, WT_EXECUTEONLYONCE)) processWait_ = nullptr;
+}
+
+ServiceRuntime::ServiceRuntime(const ServiceConfig& config, bool killOnJobClose)
     : config_(config), stateFilePath_((std::filesystem::path(config.workingDirectory) /
-        (config.name == L"php" ? L"logs/yeet-php.state" : L"logs/yeet-nginx.state")).wstring()) {
+        (L"logs/yeet-" + config.name + L".state")).wstring()), crashCleanupRequired_(killOnJobClose) {
     if (config.name == L"nginx") nginx_.emplace(config);
+    const auto jobName = L"Local\\Yeet.Job." + config.name;
+    job_.reset(CreateJobObjectW(nullptr, jobName.c_str()));
+    if (job_ && killOnJobClose) setCrashCleanup(true);
+}
+
+bool ServiceRuntime::setCrashCleanup(bool enabled) noexcept {
+    if (!job_) return false;
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+    if (!QueryInformationJobObject(job_.get(), JobObjectExtendedLimitInformation,
+        &limits, sizeof(limits), nullptr)) return false;
+    if (enabled) limits.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    else limits.BasicLimitInformation.LimitFlags &= ~JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (!SetInformationJobObject(job_.get(), JobObjectExtendedLimitInformation, &limits, sizeof(limits))) return false;
+    crashCleanupEnabled_ = enabled;
+    return true;
 }
 
 UniqueHandle ServiceRuntime::acquireState(DWORD& error) const {
@@ -118,7 +164,11 @@ bool ServiceRuntime::loadService(HANDLE state, DWORD& error) {
     }
     const auto image = master_.executablePath(error);
     if (error != ERROR_SUCCESS) return false;
-    if (CompareStringOrdinal(image.c_str(), -1, config_.executable.c_str(), -1, TRUE) != CSTR_EQUAL) {
+    auto actualImage = std::filesystem::path(image);
+    auto expectedImage = std::filesystem::path(config_.executable);
+    actualImage.make_preferred();
+    expectedImage.make_preferred();
+    if (CompareStringOrdinal(actualImage.c_str(), -1, expectedImage.c_str(), -1, TRUE) != CSTR_EQUAL) {
         master_.reset();
         error = ERROR_INVALID_DATA; // Never adopt a process belonging to a different runtime.
         return false;
@@ -151,7 +201,23 @@ bool ServiceRuntime::saveService(HANDLE state, DWORD& error) const {
 }
 
 ServiceResult ServiceRuntime::execute(Operation operation) {
-    if (!nginx_) return executePhp(operation);
+    expectedExit_.store(operation == Operation::Stop || operation == Operation::Restart, std::memory_order_release);
+    ServiceResult result;
+    try {
+        if (config_.name == L"php") result = executePhp(operation);
+        else if (!nginx_) result = executeDatabase(operation);
+        else result = executeNginx(operation);
+    } catch (...) {
+        refreshProcessWait();
+        expectedExit_.store(false, std::memory_order_release);
+        throw;
+    }
+    refreshProcessWait();
+    expectedExit_.store(false, std::memory_order_release);
+    return result;
+}
+
+ServiceResult ServiceRuntime::executeNginx(Operation operation) {
     if (config_.workingDirectory.empty()) return failure(L"Could not resolve the Yeet executable directory.", ERROR_PATH_NOT_FOUND);
     // A missing distribution has no state to lock. Read-only status and a no-op
     // stop remain useful on a fresh install, while start reports the exact path.
@@ -164,7 +230,7 @@ ServiceResult ServiceRuntime::execute(Operation operation) {
             if (operation == Operation::Stop) return {0, L"nginx is already stopped (not installed)."};
         }
         return failure(L"Nginx directory is unavailable: " + config_.workingDirectory +
-            L"\nCheck workingDirectory in yeet.json.", error);
+            L"\nCheck the installed Nginx runtime and yeet.ini selection.", error);
     }
     DWORD error = 0;
     auto state = acquireState(error);
@@ -175,6 +241,12 @@ ServiceResult ServiceRuntime::execute(Operation operation) {
             L"The recorded Nginx master exited unexpectedly. Identity retained; inspect logs and any remaining workers before recovery." :
             L"Failed to validate Nginx master identity.";
         return failure(nginx_->diagnostic(reason), error);
+    }
+    if (operation == Operation::Reload) {
+        if (!running) return {1, L"Nginx is not running; generated sites are saved for its next start."};
+        std::wstring message;
+        if (!nginx_->reload(message)) return {1, std::move(message)};
+        return {0, L"Nginx reloaded generated site configuration."};
     }
     if (operation == Operation::Status)
         return {0, running ? std::wstring(stopRequested_ ? L"nginx  stopping  PID " : L"nginx  running  PID ") +
@@ -194,9 +266,26 @@ ServiceResult ServiceRuntime::execute(Operation operation) {
         if (operation == Operation::Stop)
             return {0, running ? L"nginx stopped gracefully." : L"nginx is already stopped."};
     }
+    if (config_.port) {
+        const auto port = PortChecker::check(config_.port);
+        if (port.state == PortState::InUse) {
+            std::wstring conflict = L"Nginx HTTP port " + std::to_wstring(config_.port) + L" is already in use";
+            if (port.processId) conflict += L" by PID " + std::to_wstring(port.processId) + L" (" + port.executable + L")";
+            return {1, conflict + L". Match the http port in yeet.ini to the listen directive in nginx.conf."};
+        }
+        if (port.state == PortState::PermissionDenied)
+            return {1, L"Permission denied while checking the Nginx HTTP port " + std::to_wstring(config_.port) + L"."};
+        if (port.state == PortState::Error) return failure(L"Could not check the Nginx HTTP port.", port.error);
+    }
     stopRequested_ = false;
     if (!nginx_->prepareStart(message)) return {1, std::move(message)};
-    if (!master_.start(config_.executable, nginx_->arguments(), config_.workingDirectory, error))
+    if (!job_) return failure(L"Could not create the Nginx job object.", GetLastError());
+    if (crashCleanupRequired_ && !crashCleanupEnabled_)
+        return {1, L"Could not enable tray crash cleanup for the Nginx Job Object; service was not started."};
+    const auto logDirectory = std::filesystem::path(config_.workingDirectory) / L"logs";
+    const auto stdoutLog = (logDirectory / (L"yeet-" + config_.name + L"-stdout.log")).wstring();
+    const auto stderrLog = (logDirectory / (L"yeet-" + config_.name + L"-stderr.log")).wstring();
+    if (!master_.start(config_.executable, nginx_->arguments(), config_.workingDirectory, error, job_.get(), stdoutLog, stderrLog, config_.environment))
         return failure(L"Failed to start Nginx: " + config_.executable, error);
     expectedCreationTime_ = master_.creationTime(error);
     if (error != ERROR_SUCCESS || !saveService(state.get(), error)) {
@@ -227,6 +316,66 @@ ServiceResult ServiceRuntime::execute(Operation operation) {
     return {0, L"nginx started (PID " + std::to_wstring(master_.pid()) + L")."};
 }
 
+ServiceResult ServiceRuntime::executeDatabase(Operation operation) {
+    DWORD error = 0;
+    if (!std::filesystem::is_directory(config_.workingDirectory)) {
+        if (master_.isRunning(&error)) {
+            if (operation == Operation::Status)
+                return {0, config_.name + L" runtime files are unavailable; managed database PID " + std::to_wstring(master_.pid()) + L" is still running"};
+            if (operation == Operation::Stop || operation == Operation::Restart)
+                return {1, config_.name + L" runtime files are unavailable; the managed database remains running because Yeet cannot request a graceful shutdown."};
+        }
+        return {operation == Operation::Status || operation == Operation::Stop ? 0 : 1,
+            config_.name + L" runtime is unavailable: " + config_.workingDirectory};
+    }
+    auto state = acquireState(error);
+    if (!state) return failure(L"Could not access database state.", error);
+    const bool running = loadService(state.get(), error);
+    if (error) return failure(L"Could not validate database process identity.", error);
+    if (operation == Operation::Status)
+        return {0, running ? config_.name + L"  running  PID " + std::to_wstring(master_.pid()) : config_.name + L"  stopped"};
+    if (operation == Operation::Start && running) return {1, config_.name + L" is already running."};
+    if (operation == Operation::Stop || operation == Operation::Restart) {
+        if (running) {
+            std::wstring message;
+            if (!DatabaseService::stop(config_, master_, message)) return {1, std::move(message)};
+        }
+        if (!clearService(state.get(), error)) return failure(L"Could not clear database state.", error);
+        if (operation == Operation::Stop) return {0, running ? config_.name + L" stopped gracefully." : config_.name + L" is already stopped."};
+    }
+    std::wstring initializedMessage;
+    if (!DatabaseService::initialized(config_, initializedMessage)) return {1, std::move(initializedMessage)};
+    const auto port = PortChecker::check(config_.port);
+    if (port.state == PortState::InUse) {
+        std::wstring message = config_.name + L" port " + std::to_wstring(config_.port) + L" is already in use";
+        if (port.processId) message += L" by PID " + std::to_wstring(port.processId) + L" (" + port.executable + L")";
+        return {1, message + L"."};
+    }
+    if (port.state != PortState::Free) return failure(L"Could not check database port.", port.error);
+    if (!job_) return failure(L"Could not create the database job object.", GetLastError());
+    if (crashCleanupRequired_ && !crashCleanupEnabled_)
+        return {1, L"Could not enable tray crash cleanup for the database Job Object; service was not started."};
+    const auto logDirectory = std::filesystem::path(config_.workingDirectory) / L"logs";
+    const auto stdoutLog = (logDirectory / (L"yeet-" + config_.name + L"-stdout.log")).wstring();
+    const auto stderrLog = (logDirectory / (L"yeet-" + config_.name + L"-stderr.log")).wstring();
+    if (!master_.start(config_.executable, config_.arguments, config_.workingDirectory, error, job_.get(), stdoutLog, stderrLog, config_.environment))
+        return failure(L"Failed to start " + config_.name + L": " + config_.executable, error);
+    expectedCreationTime_ = master_.creationTime(error);
+    if (error || !saveService(state.get(), error)) {
+        DWORD ignored = 0;
+        if (master_.isRunning()) DatabaseService::stop(config_, master_, initializedMessage);
+        clearService(state.get(), ignored);
+        return failure(L"Could not record database process identity.", error);
+    }
+    DWORD code = 0;
+    if (master_.waitForExit(5000, code, error)) {
+        clearService(state.get(), error);
+        return {1, config_.name + L" exited during startup (exit code " + std::to_wstring(code) + L"). Check initialization and logs."};
+    }
+    if (error != ERROR_TIMEOUT) return failure(L"Could not observe database process.", error);
+    return {0, config_.name + L" started (PID " + std::to_wstring(master_.pid()) + L"). Verify readiness with status and your database client."};
+}
+
 ServiceResult ServiceRuntime::executePhp(Operation operation) {
     DWORD attributes = GetFileAttributesW(config_.workingDirectory.c_str());
     if (attributes == INVALID_FILE_ATTRIBUTES) {
@@ -247,7 +396,13 @@ ServiceResult ServiceRuntime::executePhp(Operation operation) {
     if (operation == Operation::Start && running)
         return {1, L"php is already running (PID " + std::to_wstring(master_.pid()) + L")."};
     if (operation == Operation::Stop || operation == Operation::Restart) {
-        if (running && !master_.stop(5000, error)) return failure(L"Could not stop the managed PHP process.", error);
+        if (running && (!job_ || !TerminateJobObject(job_.get(), 0)))
+            return failure(L"Could not stop the managed PHP job.", job_ ? GetLastError() : ERROR_INVALID_HANDLE);
+        DWORD exitCode = 0;
+        if (running && !master_.waitForExit(5000, exitCode, error)) {
+            if (error != ERROR_TIMEOUT || !master_.stop(5000, error))
+                return failure(L"PHP did not exit after job shutdown or exact-process cleanup.", error);
+        }
         if (!clearService(state.get(), error)) return failure(L"Could not clear PHP state.", error);
         if (operation == Operation::Stop) return {0, running ? L"php stopped." : L"php is already stopped."};
     }
@@ -258,7 +413,23 @@ ServiceResult ServiceRuntime::executePhp(Operation operation) {
     std::wstring arguments;
     try { arguments = PhpService::arguments(config_); }
     catch (const ConfigError& exception) { return {1, exception.message}; }
-    if (!master_.start(config_.executable, arguments, config_.workingDirectory, error))
+    const auto portStatus = PortChecker::check(PhpService::port(config_.arguments));
+    if (portStatus.state == PortState::InUse) {
+        std::wstring message = L"PHP FastCGI port is already in use: " + std::to_wstring(portStatus.port);
+        if (portStatus.processId) message += L" by PID " + std::to_wstring(portStatus.processId) + L" (" + portStatus.executable + L")";
+        return {1, message + L"."};
+    }
+    if (portStatus.state == PortState::PermissionDenied)
+        return {1, L"Permission denied while checking the PHP FastCGI port " + std::to_wstring(portStatus.port) + L"."};
+    if (portStatus.state == PortState::Error)
+        return failure(L"Could not check the PHP FastCGI port.", portStatus.error);
+    if (!job_) return failure(L"Could not create the PHP job object.", GetLastError());
+    if (crashCleanupRequired_ && !crashCleanupEnabled_)
+        return {1, L"Could not enable tray crash cleanup for the PHP Job Object; service was not started."};
+    const auto logDirectory = std::filesystem::path(config_.workingDirectory) / L"logs";
+    const auto stdoutLog = (logDirectory / (L"yeet-" + config_.name + L"-stdout.log")).wstring();
+    const auto stderrLog = (logDirectory / (L"yeet-" + config_.name + L"-stderr.log")).wstring();
+    if (!master_.start(config_.executable, arguments, config_.workingDirectory, error, job_.get(), stdoutLog, stderrLog, config_.environment))
         return failure(L"Failed to start PHP: " + config_.executable, error);
     expectedCreationTime_ = master_.creationTime(error);
     std::wstring message;

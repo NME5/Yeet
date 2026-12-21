@@ -23,7 +23,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
                 return yeet::runCli(argc, argv, nullptr);
         }
         const auto config = yeet::ConfigLoader::load(yeet::ConfigLoader::defaultPath());
-        yeet::ServiceManager services(config);
+        yeet::ServiceManager services(config, !cliMode);
         if (cliMode) return yeet::runCli(argc, argv, &services);
         yeet::Tray tray(instance, services);
         return tray.run();

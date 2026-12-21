@@ -2,9 +2,20 @@ param([Parameter(Mandatory=$true)][string]$Exe)
 $ErrorActionPreference = 'Stop'
 $sourceExe = (Resolve-Path -LiteralPath $Exe).Path
 $outputDirectory = [IO.Path]::GetDirectoryName($sourceExe)
-$sourcePhp = Join-Path $outputDirectory 'bin\php'
-$sourceNginx = Join-Path $outputDirectory 'bin\nginx'
-if (!(Test-Path (Join-Path $sourcePhp 'php-cgi.exe')) -or !(Test-Path (Join-Path $sourceNginx 'nginx.exe'))) {
+function Resolve-RuntimeDirectory([string]$Service, [string]$Executable) {
+    $base = Join-Path $outputDirectory ("bin\" + $Service)
+    if (Test-Path -LiteralPath (Join-Path $base $Executable) -PathType Leaf) { return $base }
+    if (Test-Path -LiteralPath $base -PathType Container) {
+        $versioned = Get-ChildItem -LiteralPath $base -Directory | Where-Object {
+            Test-Path -LiteralPath (Join-Path $_.FullName $Executable) -PathType Leaf
+        } | Sort-Object { try { [version]$_.Name } catch { [version]'0.0' } } -Descending | Select-Object -First 1
+        if ($versioned) { return $versioned.FullName }
+    }
+    return $null
+}
+$sourcePhp = Resolve-RuntimeDirectory 'php' 'php-cgi.exe'
+$sourceNginx = Resolve-RuntimeDirectory 'nginx' 'nginx.exe'
+if (!$sourcePhp -or !$sourceNginx) {
     Write-Host 'SKIP: local PHP and Nginx binaries are required. No runtime downloads or simulated integration results.'
     exit 77
 }
@@ -16,6 +27,14 @@ $nginx = Join-Path $root 'bin\nginx'
 $completed = $false
 $listener = $null
 $owned = New-Object 'System.Collections.Generic.List[System.Diagnostics.Process]'
+$httpProbe = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, 0)
+$httpProbe.Start()
+$httpPort = $httpProbe.LocalEndpoint.Port
+$httpProbe.Stop()
+$fastcgiProbe = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, 0)
+$fastcgiProbe.Start()
+$fastcgiPort = $fastcgiProbe.LocalEndpoint.Port
+$fastcgiProbe.Stop()
 function Run([string]$Command, [int]$Code, [string]$Text) {
     $info = New-Object Diagnostics.ProcessStartInfo
     $info.FileName = $app
@@ -50,15 +69,23 @@ try {
     Copy-Item -LiteralPath (Join-Path $sourceNginx 'nginx.exe') -Destination $nginx
     Get-ChildItem -LiteralPath $sourceNginx -Filter '*.dll' -File | Copy-Item -Destination $nginx
     Copy-Item -LiteralPath (Join-Path $sourceNginx 'conf\fastcgi_params') -Destination (Join-Path $nginx 'conf')
-    Copy-Item -LiteralPath (Join-Path $PSScriptRoot '..\yeet.json') -Destination $root
-    Copy-Item -LiteralPath (Join-Path $PSScriptRoot '..\resources\nginx.conf.example') -Destination (Join-Path $nginx 'conf\nginx.conf')
+    $ini = Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\yeet.ini') -Raw
+    $ini = $ini.Replace('http=8080', "http=$httpPort").Replace('fastcgi=9000', "fastcgi=$fastcgiPort")
+    [IO.File]::WriteAllText((Join-Path $root 'yeet.ini'), $ini)
+    $nginxTemplate = Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\resources\nginx.conf.example') -Raw
+    $webRoot = (Join-Path $root 'www').Replace('\', '/')
+    $configRoot = (Join-Path $root 'config').Replace('\', '/')
+    $nginxConfig = $nginxTemplate.Replace('@YEET_WEB_ROOT@', $webRoot).Replace('@YEET_CONFIG_ROOT@', $configRoot)
+    $nginxConfig = $nginxConfig.Replace('listen 127.0.0.1:8080;', "listen 127.0.0.1:$httpPort;")
+    $nginxConfig = $nginxConfig.Replace('fastcgi_pass 127.0.0.1:9000;', "fastcgi_pass 127.0.0.1:$fastcgiPort;")
+    [IO.File]::WriteAllText((Join-Path $nginx 'conf\nginx.conf'), $nginxConfig)
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot '..\www\index.php') -Destination (Join-Path $root 'www')
-    # Fixed sample ports: never choose a new port or stop an existing listener.
+    # Use isolated loopback ports; never stop an unrelated listener.
     $start = Run 'start' 0 'nginx started'
     if ($start.IndexOf('php started') -lt 0 -or $start.IndexOf('php started') -gt $start.IndexOf('nginx started')) { throw 'Wrong startup order' }
     $status = Run 'status' 0 'php  running'
     if (!$status.Contains('nginx  running')) { throw 'Nginx not running' }
-    $response = Invoke-WebRequest -UseBasicParsing -Uri 'http://127.0.0.1:8080/index.php' -TimeoutSec 5
+    $response = Invoke-WebRequest -UseBasicParsing -Uri "http://127.0.0.1:$httpPort/index.php" -TimeoutSec 5
     if ($response.Content.Trim() -ne 'Yeet PHP is working') { throw 'PHP was not executed through Nginx' }
     [void](Run 'start php' 1 'already running')
     [void](Run 'restart' 0 'nginx started')
@@ -69,19 +96,19 @@ try {
     [IO.File]::WriteAllText((Join-Path $php 'php.ini'), 'precision=9')
     [IO.File]::WriteAllText((Join-Path $root 'www\ini.php'), '<?php echo ini_get("precision");')
     [void](Run 'start' 0 'nginx started')
-    $iniResponse = Invoke-WebRequest -UseBasicParsing -Uri 'http://127.0.0.1:8080/ini.php' -TimeoutSec 5
+    $iniResponse = Invoke-WebRequest -UseBasicParsing -Uri "http://127.0.0.1:$httpPort/ini.php" -TimeoutSec 5
     if ($iniResponse.Content.Trim() -ne '9') { throw 'Local php.ini not loaded' }
     [void](Run 'stop php' 0 'php stopped')
     [void](Run 'status php' 0 'php  stopped')
     try {
-        Invoke-WebRequest -UseBasicParsing -Uri 'http://127.0.0.1:8080/index.php' -TimeoutSec 5 | Out-Null
+        Invoke-WebRequest -UseBasicParsing -Uri "http://127.0.0.1:$httpPort/index.php" -TimeoutSec 5 | Out-Null
         throw 'Expected HTTP 502 with PHP stopped'
     } catch { if (!$_.Exception.Response -or [int]$_.Exception.Response.StatusCode -ne 502) { throw } }
     [void](Run 'stop' 0 'already stopped')
-    $listener = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, 9000)
+    $listener = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, $fastcgiPort)
     $listener.Server.ExclusiveAddressUse = $true
     $listener.Start()
-    [void](Run 'start php' 1 'startup')
+    [void](Run 'start php' 1 'port is already in use')
     [void](Run 'status php' 0 'stopped')
     $listener.Stop(); $listener = $null
     # Partial startup leaves PHP running when Nginx's config is invalid.

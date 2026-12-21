@@ -21,7 +21,10 @@ std::wstring NginxService::arguments() const {
     // Relative paths are resolved from our explicit working directory. A global
     // pid directive isolates Yeet from stock/manual logs/nginx.pid instances.
     // A conflicting pid directive in the config is rejected by nginx -t.
-    return L"-p ./ -c conf/nginx.conf -e logs/yeet-nginx-error.log -g \"pid logs/yeet-nginx.pid;\" " + extraArguments_;
+    // Windows Nginx does not reliably expand a relative prefix in FastCGI
+    // variables. Supply an absolute prefix so PHP receives absolute script paths.
+    const auto prefix = std::filesystem::path(directory_).generic_wstring() + L"/";
+    return L"-p \"" + prefix + L"\" -c conf/nginx.conf -e logs/yeet-nginx-error.log -g \"pid logs/yeet-nginx.pid;\" " + extraArguments_;
 }
 
 std::wstring NginxService::diagnostic(const std::wstring& message) const {
@@ -89,7 +92,7 @@ bool NginxService::prepareStart(std::wstring& message) const {
     if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY)) {
         const DWORD error = attributes == INVALID_FILE_ATTRIBUTES ? GetLastError() : ERROR_BAD_EXE_FORMAT;
         message = failure(L"Nginx is missing or invalid: " + executable_ +
-            L"\nCheck executable and workingDirectory in yeet.json.", error);
+            L"\nCheck the installed runtime and yeet.ini selection.", error);
         return false;
     }
     DWORD pid = 0, error = 0;
@@ -203,6 +206,11 @@ bool NginxService::stop(Process& master, std::wstring& message) const {
     if (!removePid(master.pid(), message)) return false;
     master.reset();
     return true;
+}
+
+bool NginxService::reload(std::wstring& message) const {
+    if (!runCommand(L" -t", message)) return false;
+    return runCommand(L" -s reload", message);
 }
 
 } // namespace yeet

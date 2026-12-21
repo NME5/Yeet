@@ -4,6 +4,12 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $sourceNginx = Join-Path $NginxDirectory 'nginx.exe'
+if (!(Test-Path -LiteralPath $sourceNginx -PathType Leaf) -and (Test-Path -LiteralPath $NginxDirectory -PathType Container)) {
+    $versioned = Get-ChildItem -LiteralPath $NginxDirectory -Directory | Where-Object {
+        Test-Path -LiteralPath (Join-Path $_.FullName 'nginx.exe') -PathType Leaf
+    } | Sort-Object { try { [version]$_.Name } catch { [version]'0.0' } } -Descending | Select-Object -First 1
+    if ($versioned) { $sourceNginx = Join-Path $versioned.FullName 'nginx.exe' }
+}
 if (!(Test-Path -LiteralPath $sourceNginx -PathType Leaf)) {
     Write-Host 'SKIP: real nginx.exe is absent. No Nginx runtime results are claimed and nothing will be downloaded.'
     exit 77
@@ -13,7 +19,7 @@ $sourceNginx = (Resolve-Path -LiteralPath $sourceNginx).Path
 $outputDirectory = [IO.Path]::GetDirectoryName($sourceExe)
 $testName = 'Nginx runtime ' + [guid]::NewGuid()
 $testRoot = Join-Path $outputDirectory $testName
-$runtime = Join-Path $testRoot 'configured nginx'
+$runtime = Join-Path $testRoot 'bin\nginx'
 $exePath = Join-Path $testRoot 'yeet.exe'
 $configPath = Join-Path $runtime 'conf\nginx.conf'
 $nginxExe = Join-Path $runtime 'nginx.exe'
@@ -54,8 +60,8 @@ try {
     New-Item -ItemType Directory -Path (Join-Path $runtime 'logs') | Out-Null
     New-Item -ItemType Directory -Path (Join-Path $runtime 'temp') | Out-Null
     Copy-Item -LiteralPath $sourceExe -Destination $exePath
-    [IO.File]::WriteAllText((Join-Path $testRoot 'yeet.json'), '{"services":[{"name":"nginx","executable":"configured nginx/nginx.exe","workingDirectory":"configured nginx","arguments":""}]}')
     Copy-Item -LiteralPath $sourceNginx -Destination $nginxExe
+    [IO.File]::WriteAllText((Join-Path $testRoot 'yeet.ini'), "[app]`ntld=test`nauto_start=0`n[ports]`nhttp=8080`nhttps=443`nfastcgi=9000`nmysql=3306`nmariadb=3307`npostgresql=5432`n[versions]`nnginx=default`n")
     # Stock Windows distributions are standalone; retain any adjacent runtime DLLs.
     Get-ChildItem -LiteralPath ([IO.Path]::GetDirectoryName($sourceNginx)) -Filter '*.dll' -File |
         Copy-Item -Destination $runtime
@@ -64,6 +70,8 @@ try {
     $port = $listener.LocalEndpoint.Port
     $listener.Stop()
     $listener = $null
+    $ini = Get-Content -LiteralPath (Join-Path $testRoot 'yeet.ini') -Raw
+    [IO.File]::WriteAllText((Join-Path $testRoot 'yeet.ini'), $ini.Replace('http=8080', "http=$port"))
     $configuration = "worker_processes 1;`nevents { worker_connections 64; }`nhttp { access_log off; server { listen 127.0.0.1:$port; location / { return 200 'Yeet runtime test'; } } }`n"
     [IO.File]::WriteAllText($configPath, $configuration)
     [void](Invoke-Yeet 'status nginx' 0 'stopped')
@@ -85,8 +93,7 @@ try {
     [void](Invoke-Yeet 'stop' 0 'already stopped')
 
     # Exercise absolute paths and the supported argument using the same runtime.
-    $absoluteConfig = @{services=@(@{name='nginx';executable=$nginxExe;workingDirectory=$runtime;arguments='-q'})} | ConvertTo-Json -Depth 4
-    [IO.File]::WriteAllText((Join-Path $testRoot 'yeet.json'), $absoluteConfig)
+    [IO.File]::WriteAllText((Join-Path $testRoot 'yeet.ini'), "[app]`ntld=test`nauto_start=0`n[ports]`nhttp=$port`nhttps=443`nfastcgi=9000`nmysql=3306`nmariadb=3307`npostgresql=5432`n[versions]`nnginx=default`n")
 
     [IO.File]::WriteAllText($configPath, 'invalid_nginx_directive;')
     [void](Invoke-Yeet 'start' 1 ' -t failed')
@@ -95,10 +102,7 @@ try {
     $listener = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, $port)
     $listener.Server.ExclusiveAddressUse = $true
     $listener.Start()
-    $portFailure = Invoke-Yeet 'start nginx' 1 'Check '
-    if ($portFailure -notmatch 'nginx -t failed|exited during startup') { throw 'Unexpected port conflict result.' }
-    $errorLog = Get-Content -LiteralPath (Join-Path $runtime 'logs\yeet-nginx-error.log') -Raw
-    if ($errorLog -notmatch 'bind\(\).*failed') { throw 'Missing bind-failure diagnostic.' }
+    [void](Invoke-Yeet 'start nginx' 1 "Nginx HTTP port $port is already in use")
     [void](Invoke-Yeet 'status' 0 'stopped')
     $listener.Stop()
     $listener = $null
@@ -108,7 +112,7 @@ try {
     Copy-Item -LiteralPath (Join-Path $NginxDirectory 'conf\fastcgi_params') -Destination (Join-Path $runtime 'conf')
     New-Item -ItemType Directory -Path (Join-Path $testRoot 'www') | Out-Null
     $sample = Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\resources\nginx.conf.example') -Raw
-    $sample = $sample.Replace('root ../../www;', 'root ../www;').Replace('127.0.0.1:8080', "127.0.0.1:$port")
+    $sample = $sample.Replace('@YEET_WEB_ROOT@', (Join-Path $testRoot 'www').Replace('\', '/')).Replace('127.0.0.1:8080', "127.0.0.1:$port")
     [IO.File]::WriteAllText($configPath, $sample)
     [void](Invoke-Yeet 'start' 0 'nginx started')
     [void](Invoke-Yeet 'stop' 0 'stopped gracefully')

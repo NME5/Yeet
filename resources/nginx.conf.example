@@ -1,4 +1,4 @@
-# Minimal local development config. Copy to bin/nginx/conf/nginx.conf manually.
+# Minimal local development config. Replace the two @YEET_*@ values before use.
 # Yeet supplies a dedicated pid directive; do not add a pid directive here.
 worker_processes 1;
 error_log logs/yeet-nginx-error.log notice;
@@ -12,8 +12,7 @@ http {
     server {
         listen 127.0.0.1:8080;
         server_name localhost;
-        # Relative to bin/nginx, not to the shell or conf directory.
-        root ../../www;
+        root "@YEET_WEB_ROOT@";
         index index.php index.html;
         location / {
             try_files $uri $uri/ =404;
@@ -26,4 +25,5 @@ http {
             fastcgi_param REDIRECT_STATUS 200;
         }
     }
+    include "@YEET_CONFIG_ROOT@/generated/sites/*.conf";
 }

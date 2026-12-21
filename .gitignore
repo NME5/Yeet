@@ -4,3 +4,6 @@
 /CMakeUserPresets.json
 /bin/nginx/
 /bin/php/
+/bin/mysql/
+/data/
+/mysql-*.zip

@@ -16,6 +16,7 @@ public:
     bool prepareStart(std::wstring& message) const;
     bool verifyStarted(Process& master, std::wstring& message) const;
     bool stop(Process& master, std::wstring& message) const;
+    bool reload(std::wstring& message) const;
     bool removePid(DWORD expectedPid, std::wstring& message) const;
     bool pidFileAbsent(DWORD& error) const noexcept;
     std::wstring diagnostic(const std::wstring& message) const;

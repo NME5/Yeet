@@ -2,6 +2,7 @@
 
 #include "../core/ServiceManager.h"
 #include "../core/Win32.h"
+#include "../core/FileWatcher.h"
 #include <shellapi.h>
 
 namespace yeet {
@@ -29,6 +30,8 @@ private:
     UINT taskbarCreated_ = 0;
     NOTIFYICONDATAW icon_{};
     bool iconAdded_ = false;
+    bool servicesStopped_ = false;
+    FileWatcher watcher_;
 };
 
 } // namespace yeet
