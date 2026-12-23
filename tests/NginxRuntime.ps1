@@ -109,7 +109,8 @@ try {
     [void](Invoke-Yeet 'start' 0 'nginx started')
     [void](Invoke-Yeet 'stop nginx' 0 'stopped gracefully')
     # Validate the shipped FastCGI configuration even without an installed PHP.
-    Copy-Item -LiteralPath (Join-Path $NginxDirectory 'conf\fastcgi_params') -Destination (Join-Path $runtime 'conf')
+    $sourceNginxConfig = Join-Path ([IO.Path]::GetDirectoryName($sourceNginx)) 'conf\fastcgi_params'
+    Copy-Item -LiteralPath $sourceNginxConfig -Destination (Join-Path $runtime 'conf')
     New-Item -ItemType Directory -Path (Join-Path $testRoot 'www') | Out-Null
     $sample = Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\resources\nginx.conf.example') -Raw
     $sample = $sample.Replace('@YEET_WEB_ROOT@', (Join-Path $testRoot 'www').Replace('\', '/')).Replace('127.0.0.1:8080', "127.0.0.1:$port")
