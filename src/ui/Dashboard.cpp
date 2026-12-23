@@ -1,0 +1,1211 @@
+#include "Dashboard.h"
+#include "../../resources/resource.h"
+#include <d2d1.h>
+#include <dwrite.h>
+#include <dwmapi.h>
+#include <shellapi.h>
+#include <windowsx.h>
+#include <wrl/client.h>
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <stdexcept>
+
+namespace yeet {
+namespace {
+using Microsoft::WRL::ComPtr;
+using std::to_wstring;
+using std::wstring;
+using std::wstring_view;
+using Box = D2D1_RECT_F;
+using Color = unsigned;
+constexpr wchar_t className[] = L"Yeet.DashboardWindow";
+constexpr UINT finished = WM_APP + 21;
+constexpr UINT_PTR spinner = 1;
+constexpr int side = 184, bar = 58, footer = 32, rowHeight = 46;
+constexpr int regular = 0, medium = 1, captionFont = 2, title = 3, icon = 4, largeIcon = 5, windowIcon = 6;
+constexpr const wchar_t* pages[] = {L"Overview", L"Services", L"Sites", L"Databases", L"Settings"};
+constexpr const wchar_t* symbols[] = {L"\uE80F", L"\uE950", L"\uE774", L"\uEEDA", L"\uE713"};
+constexpr const wchar_t* locations[] = {L"www", L"config", L"logs"};
+constexpr const wchar_t* labels[] = {L"Projects", L"Config", L"Logs"};
+
+Box box(int x, int y, int w, int h) {
+    return D2D1::RectF(float(x), float(y), float(x + w), float(y + h));
+}
+void check(HRESULT hr) {
+    if (FAILED(hr))
+        throw std::runtime_error("Dashboard graphics unavailable");
+}
+struct Palette {
+    Color paper, sidebar, panel, stripe, line, ink, muted, accent, selection, field, hover, green, red;
+};
+constexpr Palette light = {0xffffff, 0xeef1f6, 0xf8f9fb, 0xf5f6f8, 0xe2e5eb, 0x1b1d22, 0x646974,
+                           0x086bdc, 0xdceafc, 0xedf0f4, 0xe1e5ec, 0x159457, 0xc73a42};
+constexpr Palette night = {0x202124, 0x27292e, 0x25262a, 0x292b30, 0x383a41, 0xf3f4f8, 0xb1b5bf,
+                           0x65adff, 0x244369, 0x34363c, 0x404249, 0x49d48c, 0xff878b};
+COLORREF rgb(Color c) {
+    return RGB((c >> 16) & 255, (c >> 8) & 255, c & 255);
+}
+
+struct Runtime {
+    const wchar_t* key;
+    const wchar_t* name;
+    const wchar_t* type;
+    unsigned short AppSettings::* port;
+    Color tint;
+};
+constexpr Runtime runtimes[] = {{L"nginx", L"Nginx", L"Web server", &AppSettings::httpPort, 0x159b66},
+                                {L"php", L"PHP", L"FastCGI", &AppSettings::fastcgiPort, 0x7161ce},
+                                {L"mysql", L"MySQL", L"Database", &AppSettings::mysqlPort, 0x087dce},
+                                {L"mariadb", L"MariaDB", L"Database", &AppSettings::mariaDbPort, 0x14848c},
+                                {L"postgresql", L"PostgreSQL", L"Database", &AppSettings::postgresqlPort, 0x4764ac}};
+bool contains(const wstring& value, const wstring& term) {
+    return term.empty() || (!value.empty() &&
+                            FindNLSStringEx(LOCALE_NAME_USER_DEFAULT, FIND_FROMSTART | NORM_IGNORECASE, value.c_str(),
+                                            -1, term.c_str(), -1, nullptr, nullptr, nullptr, 0) >= 0);
+}
+} // namespace
+
+struct Dashboard::Graphics {
+    ComPtr<ID2D1Factory> factory;
+    ComPtr<IDWriteFactory> write;
+    ComPtr<ID2D1HwndRenderTarget> canvas;
+    ComPtr<ID2D1SolidColorBrush> brush;
+    std::array<ComPtr<IDWriteTextFormat>, 7> fonts;
+    Palette p = light;
+
+    Graphics() {
+        check(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, factory.GetAddressOf()));
+        check(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+                                  reinterpret_cast<IUnknown**>(write.GetAddressOf())));
+        constexpr float sizes[] = {13.5f, 14, 12, 19, 16, 28, 9};
+        for (int i = 0; i < int(fonts.size()); ++i) {
+            auto& f = fonts[i];
+            check(write->CreateTextFormat(
+                i >= icon ? L"Segoe MDL2 Assets" : L"Segoe UI", nullptr,
+                i == medium || i == title ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, sizes[i], L"en-us", f.GetAddressOf()));
+            f->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            f->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            if (i < icon) {
+                ComPtr<IDWriteInlineObject> ellipsis;
+                check(write->CreateEllipsisTrimmingSign(f.Get(), ellipsis.GetAddressOf()));
+                DWRITE_TRIMMING trim{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
+                f->SetTrimming(&trim, ellipsis.Get());
+            }
+        }
+    }
+    void release() {
+        logo.Reset();
+        brush.Reset();
+        canvas.Reset();
+    }
+    ComPtr<ID2D1Bitmap> logo;
+
+    void loadLogo(HWND hwnd) {
+        constexpr int size = 64;
+        const auto image = static_cast<HICON>(LoadImageW(
+            reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(hwnd, GWLP_HINSTANCE)),
+            MAKEINTRESOURCEW(IDI_YEET), IMAGE_ICON, size, size, LR_SHARED));
+        if (!image) return;
+
+        BITMAPINFO info{};
+        info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        info.bmiHeader.biWidth = size;
+        info.bmiHeader.biHeight = -size;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        void* pixels = nullptr;
+        HDC dc = CreateCompatibleDC(nullptr);
+        if (!dc) return;
+        HBITMAP bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &pixels, nullptr, 0);
+        if (bitmap) {
+            const auto previous = SelectObject(dc, bitmap);
+            ZeroMemory(pixels, size * size * 4);
+            if (DrawIconEx(dc, 0, 0, image, size, size, 0, nullptr, DI_NORMAL)) {
+                GdiFlush();
+                canvas->CreateBitmap(D2D1::SizeU(size, size), pixels, size * 4,
+                    D2D1::BitmapProperties(D2D1::PixelFormat(
+                        DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED)),
+                    logo.GetAddressOf());
+            }
+            SelectObject(dc, previous);
+            DeleteObject(bitmap);
+        }
+        DeleteDC(dc);
+    }
+
+    void begin(HWND hwnd, UINT dpi, bool glass) {
+        if (!canvas) {
+            RECT r{};
+            GetClientRect(hwnd, &r);
+            const auto props = D2D1::RenderTargetProperties(
+                D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,
+                                  glass ? D2D1_ALPHA_MODE_PREMULTIPLIED : D2D1_ALPHA_MODE_IGNORE),
+                float(dpi), float(dpi));
+            check(factory->CreateHwndRenderTarget(
+                props, D2D1::HwndRenderTargetProperties(hwnd, D2D1::SizeU(UINT(r.right), UINT(r.bottom))),
+                canvas.GetAddressOf()));
+            check(canvas->CreateSolidColorBrush(D2D1::ColorF(p.ink), brush.GetAddressOf()));
+            loadLogo(hwnd);
+        }
+        canvas->BeginDraw();
+        canvas->Clear(D2D1::ColorF(p.paper));
+    }
+    ID2D1Brush* ink(Color c, float alpha = 1) {
+        brush->SetColor(D2D1::ColorF(c, alpha));
+        return brush.Get();
+    }
+    void fill(Box b, Color c, float radius = 0, float alpha = 1) {
+        if (radius)
+            canvas->FillRoundedRectangle(D2D1::RoundedRect(b, radius, radius), ink(c, alpha));
+        else
+            canvas->FillRectangle(b, ink(c, alpha));
+    }
+    void dot(float x, float y, float r, Color c) { canvas->FillEllipse(D2D1::Ellipse({x, y}, r, r), ink(c)); }
+    void label(Box b, wstring_view s, Color c, int style = regular,
+               DWRITE_TEXT_ALIGNMENT align = DWRITE_TEXT_ALIGNMENT_LEADING) {
+        if (s.empty() || b.right <= b.left)
+            return;
+        auto& f = fonts[style];
+        f->SetTextAlignment(align);
+        canvas->DrawText(s.data(), UINT32(s.size()), f.Get(), b, ink(c), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    }
+    void center(Box b, wstring_view s, Color c, int style = regular) {
+        label(b, s, c, style, DWRITE_TEXT_ALIGNMENT_CENTER);
+    }
+    void database(Box rect, Color c) {
+        const float cx = (rect.left + rect.right) * .5f, cy = (rect.top + rect.bottom) * .5f;
+        const float scale = (rect.bottom - rect.top) / 26;
+        const float rx = 6 * scale, ry = 2.3f * scale;
+        const float stroke = 1.45f * scale;
+        canvas->DrawEllipse(D2D1::Ellipse({cx, cy - 5 * scale}, rx, ry), ink(c), stroke);
+        for (float sign : {-1.f, 1.f})
+            canvas->DrawLine({cx + sign * rx, cy - 5 * scale}, {cx + sign * rx, cy + 5 * scale}, ink(c), stroke);
+        for (float y : {cy, cy + 5 * scale}) {
+            canvas->PushAxisAlignedClip({cx - rx - stroke, y, cx + rx + stroke, y + ry + stroke},
+                                        D2D1_ANTIALIAS_MODE_ALIASED);
+            canvas->DrawEllipse(D2D1::Ellipse({cx, y}, rx, ry), ink(c), stroke);
+            canvas->PopAxisAlignedClip();
+        }
+    }
+    void tile(int x, int y, int size, const Item& item) {
+        if (item.site) {
+            fill(box(x, y + size / 6, size / 2, size / 2), 0x318fe0, size * .09f);
+            fill(box(x, y + size / 4, size, 2 * size / 3), 0x50b3fb, size * .10f);
+            fill(box(x + 1, y + size / 4, size - 2, 2), 0x96dafa, 1);
+            return;
+        }
+        for (const auto& runtime : runtimes)
+            if (item.key == runtime.key) {
+                auto rect = box(x, y, size, size);
+                fill(rect, runtime.tint, size * .25f);
+                if (item.type == L"Database") {
+                    database(rect, 0xffffff);
+                } else
+                    center(rect, item.key == L"php" ? L"\uE943" : L"\uE774", 0xffffff, size > 32 ? largeIcon : icon);
+            }
+    }
+    void spin(int x, int y) {
+        const int phase = int((GetTickCount64() / 80) % 12);
+        for (int i = 0; i < 12; ++i) {
+            const float a = float(i + phase) * .523599f;
+            const float dx = std::cos(a), dy = std::sin(a);
+            canvas->DrawLine({float(x) + dx * 4, float(y) + dy * 4}, {float(x) + dx * 7, float(y) + dy * 7},
+                             ink(p.accent, .12f + .08f * float(i)), 1.8f);
+        }
+    }
+};
+
+struct Dashboard::View {
+    struct Area {
+        Box rect;
+        Target target;
+    };
+    std::vector<Area> areas;
+    int width = 0, height = 0, top = 0, capacity = 1, thumbY = 0, travel = 0;
+    Box search{};
+    bool details = false;
+    int end = 0;
+};
+
+Dashboard::Dashboard(HINSTANCE instance, ServiceManager& services) noexcept
+    : instance_(instance), services_(services) {}
+Dashboard::~Dashboard() {
+    waitForOperation();
+    if (window_)
+        DestroyWindow(window_);
+    if (windowClass_)
+        UnregisterClassW(className, instance_);
+    if (searchFont_)
+        DeleteObject(searchFont_);
+    if (searchBrush_)
+        DeleteObject(searchBrush_);
+}
+
+void Dashboard::theme() {
+    DWORD value = 1, bytes = sizeof(value);
+    RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                 L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &value, &bytes);
+    dark_ = value == 0;
+    graphics_->p = dark_ ? night : light;
+    const BOOL dark = dark_;
+    DwmSetWindowAttribute(window_, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
+    const DWM_SYSTEMBACKDROP_TYPE backdrop = DWMSBT_MAINWINDOW;
+    MARGINS margins{MulDiv(side, dpi_, 96), 0, 0, 0};
+    mica_ = SUCCEEDED(DwmSetWindowAttribute(window_, DWMWA_SYSTEMBACKDROP_TYPE, &backdrop, sizeof(backdrop))) &&
+            SUCCEEDED(DwmExtendFrameIntoClientArea(window_, &margins));
+    graphics_->release();
+    if (searchBrush_)
+        DeleteObject(searchBrush_);
+    searchBrush_ = CreateSolidBrush(rgb(graphics_->p.field));
+    HFONT font = CreateFontW(-MulDiv(14, dpi_, 96), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+    SendMessageW(search_, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+    if (searchFont_)
+        DeleteObject(searchFont_);
+    searchFont_ = font;
+    resize();
+}
+
+bool Dashboard::show() {
+    if (!window_) {
+        root_ = ConfigLoader::defaultPath().parent_path();
+        graphics_ = std::make_unique<Graphics>();
+        view_ = std::make_unique<View>();
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.hInstance = instance_;
+        wc.lpfnWndProc = windowProc;
+        wc.lpszClassName = className;
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hIcon = LoadIconW(instance_, MAKEINTRESOURCEW(IDI_YEET));
+        if (!windowClass_)
+            windowClass_ = RegisterClassExW(&wc);
+        if (!windowClass_)
+            return false;
+        dpi_ = GetDpiForSystem();
+        RECT work{};
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+        const int w = std::min<int>(work.right - work.left, MulDiv(1110, dpi_, 96));
+        const int h = std::min<int>(work.bottom - work.top, MulDiv(680, dpi_, 96));
+        window_ = CreateWindowExW(0, className, L"Yeet", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                                  (work.left + work.right - w) / 2, (work.top + work.bottom - h) / 2, w, h, nullptr,
+                                  nullptr, instance_, this);
+        if (!window_)
+            return false;
+        dpi_ = GetDpiForWindow(window_);
+        search_ = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | ES_AUTOHSCROLL | WS_TABSTOP, 0, 0, 1, 1, window_,
+                                  nullptr, instance_, nullptr);
+        if (!search_) {
+            DestroyWindow(window_);
+            return false;
+        }
+        SetWindowPos(window_, nullptr, 0, 0, 0, 0,
+                     SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        SendMessageW(search_, EM_SETLIMITTEXT, 128, 0);
+        theme();
+    }
+    refresh();
+    ShowWindow(window_, IsIconic(window_) ? SW_RESTORE : SW_SHOW);
+    SetForegroundWindow(window_);
+    UpdateWindow(window_);
+    return true;
+}
+
+void Dashboard::invalidate() {
+    if (window_)
+        InvalidateRect(window_, nullptr, FALSE);
+}
+
+void Dashboard::resize() {
+    if (!window_ || !search_ || IsIconic(window_))
+        return;
+    RECT r{};
+    GetClientRect(window_, &r);
+    auto& v = *view_;
+    v.width = MulDiv(r.right, 96, dpi_);
+    v.height = MulDiv(r.bottom, 96, dpi_);
+    if (graphics_->canvas && FAILED(graphics_->canvas->Resize(D2D1::SizeU(UINT(r.right), UINT(r.bottom)))))
+        graphics_->release();
+    const int sw = std::clamp(v.width - 650, 138, 228);
+    v.search = box(v.width - 112 - sw, 14, sw, 30);
+    const auto px = [this](int n) { return MulDiv(n, dpi_, 96); };
+    MoveWindow(search_, px(int(v.search.left) + 29), px(20), px(sw - 54), px(19), TRUE);
+    v.details = inspector_ && v.width >= 966 && page_ != Page::Settings && v.height >= 526;
+    v.end = v.width - (v.details ? 236 : 0);
+    v.top = bar + (page_ == Page::Overview ? 120 : 64) + 32;
+    v.capacity = std::max(1, (v.height - footer - v.top - 5) / rowHeight);
+    first_ = std::clamp(first_, 0, std::max(0, int(filtered_.size()) - v.capacity));
+    v.areas.clear();
+    invalidate();
+}
+
+void Dashboard::setSites(std::vector<ProjectSite> sites) {
+    sites_ = std::move(sites);
+    if (window_)
+        refresh();
+}
+
+void Dashboard::refresh() {
+    if (busy_ || !window_)
+        return;
+    settings_ = services_.settings();
+    items_.clear();
+    const auto names = services_.serviceNames();
+    for (const auto& runtime : runtimes) {
+        if (std::find(names.begin(), names.end(), runtime.key) == names.end())
+            continue;
+        Item item;
+        item.key = runtime.key;
+        item.name = runtime.name;
+        item.type = runtime.type;
+        item.port = to_wstring(settings_.*runtime.port);
+        item.address = L"127.0.0.1:" + item.port;
+        item.version = settings_.activeVersions[item.key];
+        item.directory = root_ / L"bin" / item.key;
+        if (item.version == L"default")
+            item.version = L"Default";
+        else
+            item.directory /= item.version;
+        const auto state = services_.command(Operation::Status, item.key);
+        if (state.exitCode)
+            item.error = state.message;
+        else if (const auto pos = state.message.find(L" PID "); pos != wstring::npos) {
+            item.pid = state.message.substr(pos + 5);
+            item.pid = item.pid.substr(0, item.pid.find_first_not_of(L"0123456789"));
+            item.running = true;
+        }
+        items_.push_back(std::move(item));
+    }
+    for (const auto& s : sites_) {
+        Item item;
+        item.site = true;
+        item.key = L"site/" + s.domain;
+        item.name = s.name;
+        item.type = s.documentRoot == s.directory ? L"Project" : L"Public folder";
+        item.address = s.domain + L":" + to_wstring(settings_.httpPort);
+        item.directory = s.directory;
+        items_.push_back(std::move(item));
+    }
+    filter();
+}
+
+void Dashboard::filter() {
+    filtered_.clear();
+    int current = -1;
+    for (int i = 0; i < int(items_.size()); ++i) {
+        const auto& a = items_[i];
+        if (page_ == Page::Settings || (page_ == Page::Sites) != a.site ||
+            (page_ == Page::Databases && a.type != L"Database"))
+            continue;
+        if (!query_.empty() && !contains(a.name, query_) && !contains(a.address, query_) &&
+            !contains(a.version, query_) && !contains(a.type, query_) && !contains(a.pid, query_))
+            continue;
+        if (a.key == selected_)
+            current = int(filtered_.size());
+        filtered_.push_back(i);
+    }
+    if (current < 0)
+        current = 0;
+    select(current);
+}
+
+void Dashboard::scroll(int first) {
+    first_ = std::clamp(first, 0, std::max(0, int(filtered_.size()) - view_->capacity));
+    invalidate();
+}
+void Dashboard::select(int row) {
+    if (filtered_.empty()) {
+        selected_.clear();
+        scroll(0);
+        return;
+    }
+    row = std::clamp(row, 0, int(filtered_.size()) - 1);
+    selected_ = items_[filtered_[row]].key;
+    scroll(std::clamp(first_, row - view_->capacity + 1, row));
+}
+void Dashboard::navigate(Page page, bool remember) {
+    if (page_ == page)
+        return;
+    if (remember) {
+        if (back_.size() >= 64)
+            back_.erase(back_.begin());
+        back_.push_back(page_);
+        forward_.clear();
+    }
+    page_ = page;
+    first_ = 0;
+    SetFocus(window_);
+    SetWindowTextW(search_, L"");
+    ShowWindow(search_, SW_HIDE);
+    query_.clear();
+    resize();
+    filter();
+}
+
+void Dashboard::paint() {
+    PAINTSTRUCT ps{};
+    BeginPaint(window_, &ps);
+    struct End {
+        HWND w;
+        PAINTSTRUCT& ps;
+        ~End() { EndPaint(w, &ps); }
+    } endPaint{window_, ps};
+    if (!search_ || IsIconic(window_) || !IsWindowVisible(window_))
+        return;
+    auto& v = *view_;
+    auto& g = *graphics_;
+    const auto& p = g.p;
+    const int w = v.width, h = v.height, right = v.end, left = side + 20, edge = right - 20;
+    const int count = int(filtered_.size());
+    const bool sites = page_ == Page::Sites, settings = page_ == Page::Settings;
+    const bool overview = page_ == Page::Overview;
+    int running = 0, total = 0;
+    const Item* selected = nullptr;
+    int selectedIndex = -1;
+    for (const auto& item : items_)
+        if (!item.site) {
+            ++total;
+            if (item.running)
+                ++running;
+        }
+    for (int i = 0; i < count; ++i)
+        if (items_[filtered_[i]].key == selected_) {
+            selected = &items_[filtered_[i]];
+            selectedIndex = i;
+            break;
+        }
+    g.begin(window_, dpi_, mica_);
+    v.areas.clear();
+    auto area = [&](Box b, Target t) { v.areas.push_back({b, t}); };
+    auto tool = [&](Box b, Target t, wstring_view glyph, bool enabled = true, bool active = false, int glyphFont = icon) {
+        if (enabled) {
+            area(b, t);
+            if (hover_ == t || active)
+                g.fill(b, active ? p.selection : p.hover, 6);
+        }
+        g.center(b, glyph, !enabled ? p.line : active ? p.accent : p.ink, glyphFont);
+    };
+    auto button = [&](Box b, Target t, wstring_view s, bool primary = false, bool enabled = true,
+                      bool loading = false) {
+        if (enabled)
+            area(b, t);
+        const bool hot = enabled && hover_ == t;
+        g.fill(b, !enabled ? p.field : primary ? (hot ? 0x005ec6 : 0x096edc) : hot ? p.hover : p.field, 7);
+        if (loading) {
+            g.spin(int(b.left) + 14, int((b.top + b.bottom) / 2));
+            b.left += 17;
+        }
+        g.center(b, s, !enabled ? p.muted : primary ? 0xffffff : p.ink, captionFont);
+    };
+    auto rule = [&](int x, int y, int width) { g.fill(box(x, y, width, 1), p.line); };
+    if (mica_) {
+        g.canvas->PushAxisAlignedClip(box(0, 0, side, h), D2D1_ANTIALIAS_MODE_ALIASED);
+        g.canvas->Clear(D2D1::ColorF(p.sidebar, .58f));
+        g.canvas->PopAxisAlignedClip();
+    } else
+        g.fill(box(0, 0, side, h), p.sidebar);
+    g.fill(box(side - 1, 0, 1, h), p.line);
+    if (g.logo) g.canvas->DrawBitmap(g.logo.Get(), box(16, 10, 38, 38));
+    g.label(box(59, 11, 112, 34), L"Yeet", p.ink, title);
+    g.label(box(21, bar + 5, 145, 24), L"Favorites", p.muted, captionFont);
+    auto nav = [&](int y, Target t, wstring_view glyph, wstring_view label, bool active) {
+        const Box b = box(10, y, side - 20, 34);
+        area(b, t);
+        if (active || hover_ == t)
+            g.fill(b, active ? p.selection : p.hover, 7);
+        if (t == Target{Action::Navigate, 3})
+            g.database(box(18, y + 3, 25, 28), p.accent);
+        else
+            g.center(box(18, y, 25, 34), glyph, p.accent, icon);
+        g.label(box(50, y, 121, 34), label, p.ink, active ? medium : regular);
+    };
+    for (int i = 0; i < 4; ++i)
+        nav(90 + i * 36, {Action::Navigate, i}, symbols[i], pages[i], int(page_) == i);
+    g.label(box(21, 249, 145, 24), L"Locations", p.muted, captionFont);
+    for (int i = 0; i < 3; ++i)
+        nav(276 + i * 36, {Action::Folder, i}, L"\uE8B7", labels[i], false);
+    nav(h - 49, {Action::Navigate, 4}, symbols[4], pages[4], settings);
+
+    g.fill(box(side, 0, w - side, bar), p.panel);
+    rule(side, bar - 1, w - side);
+    tool(box(side + 10, 14, 28, 30), {Action::Back}, L"\uE76B", !back_.empty());
+    tool(box(side + 39, 14, 28, 30), {Action::Forward}, L"\uE76C", !forward_.empty());
+    g.label(box(side + 81, 0, 143, bar), pages[int(page_)], p.ink, title);
+    const int sx = settings ? w - 82 : int(v.search.left);
+    tool(box(sx - 78, 14, 32, 30), {Action::Refresh}, L"\uE72C", !busy_);
+    if (!settings && w >= 966 && h >= 526)
+        tool(box(sx - 41, 14, 32, 30), {Action::Inspector}, L"\uE8A1", true, v.details);
+    if (!settings) {
+        g.fill(v.search, p.field, 8);
+        area(v.search, {Action::Search});
+        g.center(box(sx + 3, 14, 25, 30), L"\uE721", p.muted, icon);
+        if (!IsWindowVisible(search_))
+            g.label(box(sx + 30, 14, 100, 30), L"Search", p.muted);
+        if (!query_.empty())
+            tool(box(int(v.search.right) - 25, 16, 24, 26), {Action::Clear}, L"\uE711");
+        if (GetFocus() == search_)
+            g.canvas->DrawRoundedRectangle(D2D1::RoundedRect(v.search, 8, 8), g.ink(p.accent), 1.6f);
+    }
+    constexpr int controlSize = 28;
+    constexpr int controlTop = (bar - controlSize) / 2;
+    tool(box(w - 97, controlTop, controlSize, controlSize), {Action::Minimize}, L"\uE921", true, false, windowIcon);
+    tool(box(w - 67, controlTop, controlSize, controlSize), {Action::Maximize}, IsZoomed(window_) ? L"\uE923" : L"\uE922", true, false, windowIcon);
+    tool(box(w - 37, controlTop, controlSize, controlSize), {Action::Close}, L"\uE8BB", true, false, windowIcon);
+
+    const wstring summary = to_wstring(running) + L" of " + to_wstring(total) + L" running";
+    const wstring projects = to_wstring(sites_.size()) + (sites_.size() == 1 ? L" site" : L" sites");
+    if (settings) {
+        g.label(box(left, bar + 14, 350, 32), L"Local environment", p.ink, title);
+        const wstring values[] = {L"." + settings_.tld, to_wstring(settings_.httpPort),
+                                  to_wstring(settings_.fastcgiPort), settings_.autoStart ? L"On" : L"Off"};
+        constexpr const wchar_t* names[] = {L"Site domain", L"HTTP port", L"FastCGI port",
+                                            L"Start services on launch"};
+        for (int i = 0; i < 4; ++i) {
+            const int y = bar + 58 + i * 40;
+            g.label(box(left, y, 224, 40), names[i], p.ink);
+            g.label(box(left + 226, y, edge - left - 226, 40), values[i], p.muted, regular,
+                    DWRITE_TEXT_ALIGNMENT_TRAILING);
+            rule(left, y + 39, edge - left);
+        }
+        g.label(box(left, bar + 228, edge - left, 30), L"Edit yeet.ini and reopen Yeet to apply changes.", p.muted);
+        button(box(left, bar + 269, 136, 32), {Action::Folder, 3}, L"Open yeet.ini", true, !busy_);
+        button(box(left + 147, bar + 269, 108, 32), {Action::Folder, 2}, L"Open logs");
+        g.label(box(left, bar + 315, edge - left, 30), L"Yeet " YEET_VERSION, p.muted, captionFont);
+    } else {
+        if (overview) {
+            g.label(box(left, bar + 10, edge - left, 36), L"Local environment", p.ink, title);
+            button(box(edge - 108, bar + 14, 108, 29), {Action::Navigate, 2}, projects + L"   ›");
+        }
+        const int y = v.top - 96;
+        const bool all = busy_ && busyService_.empty();
+        if (sites) {
+            g.label(box(left, y, edge - left - 150, 64), projects + L" in www", p.ink, medium);
+            button(box(edge - 112, y + 16, 112, 31), {Action::Folder, 0}, L"Open www");
+        } else {
+            g.label(box(left, y, edge - left - 221, 64), page_ == Page::Databases ? L"Database servers" : summary,
+                    p.ink, medium);
+            if (page_ != Page::Databases) {
+                button(box(edge - 215, y + 16, 104, 31), {Action::StopAll},
+                       all && progress_ == L"Stopping" ? L"Stopping…" : L"Stop all", false, !busy_ && running > 0,
+                       all && progress_ == L"Stopping");
+                button(box(edge - 103, y + 16, 103, 31), {Action::StartAll},
+                       all && progress_ == L"Starting" ? L"Starting…" : L"Start all", true, !busy_ && running < total,
+                       all && progress_ == L"Starting");
+            }
+        }
+        const int usable = edge - left;
+        const int version = left + usable * 34 / 100, port = left + usable * 54 / 100,
+                  status = edge - usable * 32 / 100;
+        const int top = v.top;
+        const int addr = left + usable * 43 / 100;
+        rule(left, top - 32, usable);
+        rule(left, top - 1, usable);
+        g.label(box(left + 11, top - 32, 120, 32), L"Name", p.muted, captionFont);
+        if (!sites) {
+            g.label(box(version, top - 32, 90, 32), L"Version", p.muted, captionFont);
+            g.label(box(port, top - 32, 60, 32), L"Port", p.muted, captionFont);
+            g.label(box(status, top - 32, 85, 32), L"Status", p.muted, captionFont);
+        } else
+            g.label(box(addr, top - 32, 160, 32), L"Local address", p.muted, captionFont);
+        for (int i = first_; i < std::min(count, first_ + v.capacity); ++i) {
+            const auto& item = items_[filtered_[i]];
+            const int ry = top + 4 + (i - first_) * rowHeight;
+            const Box row = box(left, ry, usable, rowHeight - 2);
+            const Target t{Action::Row, i};
+            area(row, t);
+            const bool chosen = i == selectedIndex;
+            if (chosen || hover_ == t || i % 2)
+                g.fill(row, chosen ? p.selection : hover_ == t ? p.field : p.stripe, 6);
+            const int rh = rowHeight - 2;
+            g.tile(left + 10, ry + 9, 26, item);
+            g.label(box(left + 46, ry, (sites ? addr : version) - left - 54, rh), item.name, p.ink, medium);
+            if (sites) {
+                g.label(box(addr, ry, edge - addr - 46, rh), item.address, p.accent);
+                tool(box(edge - 36, ry + 7, 30, 30), {Action::Open, i}, L"\uE8A7");
+            } else {
+                g.label(box(version, ry, port - version - 4, rh), item.version, p.muted);
+                g.label(box(port, ry, status - port - 2, rh), item.port, p.muted);
+                const bool pending = busy_ && (all || busyService_ == item.key);
+                if (pending)
+                    g.spin(status + 6, ry + 22);
+                else
+                    g.dot(float(status + 5), float(ry + 22), 4,
+                          !item.error.empty() ? p.red
+                          : item.running      ? p.green
+                                              : p.muted);
+                g.label(box(status + 19, ry, edge - status - 58, rh),
+                        pending               ? progress_
+                        : !item.error.empty() ? L"Unknown"
+                        : item.running        ? L"Running"
+                                              : L"Stopped",
+                        p.ink, captionFont);
+                tool(box(edge - 36, ry + 7, 30, 30), {Action::More, i}, L"\uE712", !busy_);
+            }
+        }
+        if (count == 0) {
+            const int cy = top + std::max(52, (h - top - footer) / 2 - 25);
+            g.center(box(left, cy - 36, usable, 35), query_.empty() ? symbols[int(page_)] : L"\uE721", p.muted,
+                     largeIcon);
+            g.center(box(left, cy + 4, usable, 27),
+                     !query_.empty() ? L"No matches"
+                     : sites         ? L"No sites yet"
+                                     : L"No services found",
+                     p.ink, medium);
+            g.center(box(left, cy + 30, usable, 22),
+                     !query_.empty() ? L"Try another name or port."
+                     : sites         ? L"Add a project folder to www."
+                                     : L"Add a runtime to bin and rescan from the tray.",
+                     p.muted, captionFont);
+        }
+        if (count > v.capacity) {
+            const int track = v.capacity * rowHeight;
+            const int thumb = std::max(22, track * v.capacity / count);
+            v.travel = track - thumb;
+            v.thumbY = top + 4 + first_ * v.travel / (count - v.capacity);
+            g.fill(box(right - 10, v.thumbY, 5, thumb), p.muted, 2.5f, .65f);
+            area(box(right - 17, v.thumbY, 16, thumb), {Action::Scroll});
+        }
+
+        if (v.details) {
+            g.fill(box(right, bar, w - right, h - footer - bar), p.panel);
+            g.fill(box(right, bar, 1, h - footer - bar), p.line);
+            const int x = right + 20, width = w - x - 20;
+            if (!selected)
+                g.center(box(x, bar, width, h - bar - footer), L"No selection", p.muted);
+            else {
+                const auto& item = *selected;
+                const bool pending = busy_ && !sites && (all || busyService_ == item.key);
+                g.tile(x, bar + 24, 48, item);
+                g.label(box(x, bar + 81, width, 30), item.name, p.ink, title);
+                g.label(box(x, bar + 111, width, 22), item.type, p.muted);
+                rule(x, bar + 148, width);
+                int line = bar + 159;
+                auto detail = [&](wstring_view name, wstring_view value) {
+                    g.label(box(x, line, 67, 30), name, p.muted, captionFont);
+                    g.label(box(x + 68, line, width - 68, 30), value, p.ink, captionFont,
+                            DWRITE_TEXT_ALIGNMENT_TRAILING);
+                    line += 30;
+                };
+                if (sites) {
+                    g.label(box(x, line, width, 28), L"Local address", p.muted, captionFont);
+                    g.label(box(x, line + 25, width, 30), item.address, p.ink);
+                    line += 65;
+                    g.label(box(x, line, width, 28), L"Folder", p.muted, captionFont);
+                    g.label(box(x, line + 24, width, 30), L"www\\" + item.name, p.ink);
+                    line += 73;
+                    button(box(x, line, width, 32), {Action::Open, selectedIndex}, L"Open in browser", true);
+                } else {
+                    detail(L"Status", pending               ? progress_
+                                      : !item.error.empty() ? L"Unknown"
+                                      : item.running        ? L"Running"
+                                                            : L"Stopped");
+                    detail(L"Version", item.version);
+                    detail(L"Address", item.address);
+                    detail(L"PID", item.pid.empty() ? L"—" : item.pid);
+                    line += 14;
+                    if (!item.error.empty())
+                        button(box(x, line, width, 32), {Action::Report, selectedIndex}, L"Show error");
+                    else
+                        button(box(x, line, width, 32), {Action::Toggle, selectedIndex},
+                               pending ? progress_ + L"…" : (item.running ? L"Stop " : L"Start ") + item.name,
+                               !item.running, !busy_, pending);
+                    line += 40;
+                    button(box(x, line, width - 44, 32), {Action::Restart, selectedIndex}, L"Restart", false,
+                           !busy_ && item.running);
+                    button(box(x + width - 37, line, 37, 32), {Action::More, selectedIndex}, L"•••", false, !busy_);
+                }
+                line += 40;
+                button(box(x, line, width, 32), {Action::Reveal, selectedIndex}, L"Show in Explorer");
+            }
+        }
+    }
+    rule(side, h - footer, w - side);
+    g.fill(box(side, h - footer + 1, w - side, footer - 1), p.panel);
+    g.dot(float(left + 3), float(h - 16), 3.5f, running ? p.green : p.muted);
+    g.label(box(left + 15, h - footer, 218, footer), summary + L"   ·   " + projects, p.muted, captionFont);
+    if (!message_.empty()) {
+        const auto b = box(left + 235, h - footer, w - left - 252, footer);
+        g.label(b, message_, report_.empty() ? p.muted : p.accent, captionFont, DWRITE_TEXT_ALIGNMENT_TRAILING);
+        if (!report_.empty())
+            area(b, {Action::Report, -1});
+    }
+    if (FAILED(g.canvas->EndDraw())) {
+        g.release();
+        invalidate();
+    }
+    if (IsWindowVisible(search_))
+        InvalidateRect(search_, nullptr, TRUE);
+}
+
+Dashboard::Target Dashboard::hit(POINT pt) const {
+    if (!view_)
+        return {};
+    for (auto it = view_->areas.rbegin(); it != view_->areas.rend(); ++it) {
+        const auto& b = it->rect;
+        if (float(pt.x) >= b.left && float(pt.x) < b.right && float(pt.y) >= b.top && float(pt.y) < b.bottom)
+            return it->target;
+    }
+    return {};
+}
+
+void Dashboard::open(const wstring& path) {
+    if (reinterpret_cast<INT_PTR>(ShellExecuteW(window_, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) <=
+        32)
+        MessageBoxW(window_, path.c_str(), L"Yeet could not open this location", MB_OK | MB_ICONWARNING);
+}
+
+void Dashboard::activate(Target t) {
+    const int i = t.index;
+    switch (t.action) {
+    case Action::Navigate:
+        navigate(Page(i));
+        return;
+    case Action::Back:
+    case Action::Forward: {
+        auto& from = t.action == Action::Back ? back_ : forward_;
+        auto& to = t.action == Action::Back ? forward_ : back_;
+        if (!from.empty()) {
+            to.push_back(page_);
+            navigate(from.back(), false);
+            from.pop_back();
+        }
+        return;
+    }
+    case Action::Minimize:
+        ShowWindow(window_, SW_MINIMIZE);
+        return;
+    case Action::Maximize:
+        ShowWindow(window_, IsZoomed(window_) ? SW_RESTORE : SW_MAXIMIZE);
+        return;
+    case Action::Close:
+        ShowWindow(window_, SW_HIDE);
+        return;
+    case Action::Search:
+        if (page_ != Page::Settings) {
+            ShowWindow(search_, SW_SHOW);
+            SetFocus(search_);
+            SendMessageW(search_, EM_SETSEL, 0, -1);
+        }
+        return;
+    case Action::Clear:
+        SetWindowTextW(search_, L"");
+        ShowWindow(search_, SW_HIDE);
+        SetFocus(window_);
+        return;
+    case Action::Inspector:
+        inspector_ = !inspector_;
+        resize();
+        return;
+    case Action::Folder:
+        open((root_ / (i == 3 ? L"yeet.ini" : locations[i])).wstring());
+        return;
+    case Action::Refresh:
+        refresh();
+        return;
+    case Action::StartAll:
+        beginOperation(Operation::Start, {});
+        return;
+    case Action::StopAll:
+        beginOperation(Operation::Stop, {});
+        return;
+    case Action::Report:
+        if (i < 0) {
+            MessageBoxW(window_, report_.c_str(), L"Yeet", MB_OK);
+            return;
+        }
+        break;
+    case Action::None:
+    case Action::Scroll:
+        return;
+    default:
+        break;
+    }
+    if (i < 0 || i >= int(filtered_.size()))
+        return;
+    select(i);
+    const auto item = items_[filtered_[i]];
+    switch (t.action) {
+    case Action::More: {
+        POINT pt{};
+        GetCursorPos(&pt);
+        menu(i, pt);
+        break;
+    }
+    case Action::Open:
+        if (item.site)
+            open(L"http://" + item.address + L"/");
+        break;
+    case Action::Reveal:
+        open(item.directory.wstring());
+        break;
+    case Action::Report:
+        MessageBoxW(window_, item.error.c_str(), L"Service status", MB_OK | MB_ICONWARNING);
+        break;
+    case Action::Toggle:
+        if (!item.site && item.error.empty())
+            beginOperation(item.running ? Operation::Stop : Operation::Start, item.key);
+        break;
+    case Action::Restart:
+        if (item.running)
+            beginOperation(Operation::Restart, item.key);
+        break;
+    default:
+        break;
+    }
+}
+
+void Dashboard::menu(int row, POINT screen) {
+    if (row < 0 || row >= int(filtered_.size()) || busy_)
+        return;
+    select(row);
+    UpdateWindow(window_);
+    const auto item = items_[filtered_[row]];
+    UniqueMenu popup(CreatePopupMenu());
+    if (!popup)
+        return;
+    std::vector<ServiceConfig> versions;
+    if (item.site)
+        AppendMenuW(popup.get(), MF_STRING, 1, L"Open in browser");
+    else {
+        AppendMenuW(popup.get(), item.error.empty() ? MF_STRING : MF_GRAYED, 1, item.running ? L"Stop" : L"Start");
+        AppendMenuW(popup.get(), item.running ? MF_STRING : MF_GRAYED, 2, L"Restart");
+        versions = services_.availableVersions(item.key);
+        UniqueMenu submenu(CreatePopupMenu());
+        if (submenu && !versions.empty()) {
+            for (size_t i = 0; i < versions.size(); ++i) {
+                const auto& version = versions[i].version;
+                const bool active = settings_.activeVersions[item.key] == version;
+                AppendMenuW(submenu.get(), active ? MF_CHECKED | MF_GRAYED : MF_STRING, 100 + i,
+                            version == L"default" ? L"Default" : version.c_str());
+            }
+            if (AppendMenuW(popup.get(), MF_POPUP, reinterpret_cast<UINT_PTR>(submenu.get()), L"Version"))
+                submenu.release();
+        }
+    }
+    AppendMenuW(popup.get(), MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(popup.get(), MF_STRING, 3, L"Show in Explorer");
+    const UINT choice =
+        UINT(TrackPopupMenuEx(popup.get(), TPM_RETURNCMD | TPM_RIGHTBUTTON, screen.x, screen.y, window_, nullptr));
+    if (!choice || busy_ || row >= int(filtered_.size()) || items_[filtered_[row]].key != item.key)
+        return;
+    if (choice == 1)
+        activate({item.site ? Action::Open : Action::Toggle, row});
+    else if (choice == 2)
+        activate({Action::Restart, row});
+    else if (choice == 3)
+        activate({Action::Reveal, row});
+    else if (choice >= 100 && choice - 100 < versions.size())
+        beginOperation(Operation::Restart, item.key, versions[choice - 100].version);
+}
+
+void Dashboard::beginOperation(Operation operation, wstring service, wstring version) {
+    if (busy_)
+        return;
+    progress_ = !version.empty()                ? L"Switching"
+                : operation == Operation::Start ? L"Starting"
+                : operation == Operation::Stop  ? L"Stopping"
+                                                : L"Restarting";
+    busyService_ = service;
+    report_.clear();
+    message_ = progress_ + L" " + (service.empty() ? L"services" : service) + L"…";
+    busy_ = true;
+    SetTimer(window_, spinner, 80, nullptr);
+    invalidate();
+    const HWND hwnd = window_;
+    try {
+        operationThread_ = std::thread([this, operation, service, version, hwnd] {
+            try {
+                result_ = version.empty() ? services_.command(operation, service)
+                                          : services_.switchVersion(service, version);
+            } catch (...) {
+                result_ = {1, L"Yeet could not complete the service operation."};
+            }
+            PostMessageW(hwnd, finished, 0, 0);
+        });
+    } catch (...) {
+        busy_ = false;
+        KillTimer(window_, spinner);
+        message_ = L"Could not start the service worker.";
+        invalidate();
+    }
+}
+
+void Dashboard::waitForOperation() {
+    if (operationThread_.joinable())
+        operationThread_.join();
+}
+void Dashboard::finishOperation() {
+    if (!busy_)
+        return;
+    // Join before reading the result or accessing the live runtime registry.
+    waitForOperation();
+    KillTimer(window_, spinner);
+    busy_ = false;
+    report_ = std::move(result_.message);
+    message_ = result_.exitCode ? L"Action failed   ·   Show details" : L"Done   ·   Show details";
+    if (notificationWindow_)
+        PostMessageW(notificationWindow_, dashboardOperationFinishedMessage, 0, 0);
+    refresh();
+}
+
+bool Dashboard::translate(const MSG& msg) {
+    if (!window_ || (msg.hwnd != window_ && msg.hwnd != search_))
+        return false;
+    if (msg.message != WM_KEYDOWN && msg.message != WM_SYSKEYDOWN)
+        return false;
+    const auto key = msg.wParam;
+    if (GetKeyState(VK_CONTROL) < 0 && key == 'F') {
+        activate({Action::Search});
+        return true;
+    }
+    if (GetKeyState(VK_MENU) < 0 && (key == VK_LEFT || key == VK_RIGHT)) {
+        activate({key == VK_LEFT ? Action::Back : Action::Forward});
+        return true;
+    }
+    if (key == VK_ESCAPE && (!query_.empty() || msg.hwnd == search_)) {
+        activate({Action::Clear});
+        return true;
+    }
+    if (msg.hwnd == search_) {
+        if (key == VK_RETURN || key == VK_DOWN || key == VK_TAB) {
+            SetFocus(window_);
+            return true;
+        }
+        return false;
+    }
+    if (key == VK_TAB) {
+        activate({Action::Search});
+        return true;
+    }
+    if (key == VK_F5) {
+        refresh();
+        return true;
+    }
+    if (GetKeyState(VK_CONTROL) < 0 && key >= '1' && key <= '5') {
+        navigate(Page(key - '1'));
+        return true;
+    }
+    int i = 0;
+    for (int id : filtered_) {
+        if (items_[id].key == selected_)
+            break;
+        ++i;
+    }
+    if (key == VK_UP || key == VK_DOWN) {
+        select(i + (key == VK_UP ? -1 : 1));
+        return true;
+    }
+    if (key == VK_HOME || key == VK_END) {
+        select(key == VK_HOME ? 0 : int(filtered_.size()) - 1);
+        return true;
+    }
+    if (key == VK_RETURN && i < int(filtered_.size())) {
+        if (page_ == Page::Sites)
+            activate({Action::Open, i});
+        else
+            PostMessageW(window_, WM_CONTEXTMENU, 0, -1);
+        return true;
+    }
+    return false;
+}
+
+LRESULT Dashboard::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    const auto logical = [this](POINT pt) { return POINT{MulDiv(pt.x, 96, dpi_), MulDiv(pt.y, 96, dpi_)}; };
+    POINT point{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+    switch (msg) {
+    case WM_NCCALCSIZE:
+        if (wp) {
+            auto& r = reinterpret_cast<NCCALCSIZE_PARAMS*>(lp)->rgrc[0];
+            if (IsZoomed(hwnd)) {
+                const int inset =
+                    GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi_) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi_);
+                InflateRect(&r, -inset, -inset);
+            }
+            return 0;
+        }
+        break;
+    case WM_NCHITTEST: {
+        ScreenToClient(hwnd, &point);
+        RECT r{};
+        GetClientRect(hwnd, &r);
+        if (!IsZoomed(hwnd)) {
+            const int grip = MulDiv(5, dpi_, 96);
+            const bool l = point.x < grip, rt = point.x >= r.right - grip;
+            if (point.y < grip)
+                return l ? HTTOPLEFT : rt ? HTTOPRIGHT : HTTOP;
+            if (point.y >= r.bottom - grip)
+                return l ? HTBOTTOMLEFT : rt ? HTBOTTOMRIGHT : HTBOTTOM;
+            if (l || rt)
+                return l ? HTLEFT : HTRIGHT;
+        }
+        point = logical(point);
+        if (point.y < bar && hit(point).action == Action::None)
+            return HTCAPTION;
+        return HTCLIENT;
+    }
+    case WM_GETMINMAXINFO:
+        reinterpret_cast<MINMAXINFO*>(lp)->ptMinTrackSize = {MulDiv(816, dpi_, 96), MulDiv(462, dpi_, 96)};
+        return 0;
+    case WM_DPICHANGED: {
+        dpi_ = HIWORD(wp);
+        const auto& r = *reinterpret_cast<RECT*>(lp);
+        SetWindowPos(hwnd, nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+        if (search_)
+            theme();
+        return 0;
+    }
+    case WM_SETTINGCHANGE:
+    case WM_THEMECHANGED:
+        if (search_)
+            theme();
+        break;
+    case WM_SIZE:
+        if (wp == SIZE_MINIMIZED)
+            graphics_->release();
+        else
+            resize();
+        return 0;
+    case WM_PAINT:
+        paint();
+        return 0;
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_CTLCOLOREDIT: {
+        HDC dc = reinterpret_cast<HDC>(wp);
+        SetTextColor(dc, rgb(graphics_->p.ink));
+        SetBkColor(dc, rgb(graphics_->p.field));
+        return reinterpret_cast<LRESULT>(searchBrush_);
+    }
+    case WM_COMMAND:
+        if (search_ && reinterpret_cast<HWND>(lp) == search_) {
+            if (HIWORD(wp) == EN_CHANGE) {
+                wchar_t buf[129]{};
+                GetWindowTextW(search_, buf, 129);
+                query_ = buf;
+                first_ = 0;
+                filter();
+            }
+            if (HIWORD(wp) == EN_KILLFOCUS && query_.empty())
+                ShowWindow(search_, SW_HIDE);
+            invalidate();
+            return 0;
+        }
+        break;
+    case WM_TIMER:
+        if (wp == spinner && busy_ && IsWindowVisible(hwnd) && !IsIconic(hwnd))
+            invalidate();
+        return 0;
+    case finished:
+        finishOperation();
+        return 0;
+    case WM_MOUSEWHEEL:
+        wheel_ += GET_WHEEL_DELTA_WPARAM(wp);
+        scroll(first_ - 3 * (wheel_ / WHEEL_DELTA));
+        wheel_ %= WHEEL_DELTA;
+        return 0;
+    case WM_MOUSEMOVE: {
+        point = logical(point);
+        if (pressed_.action == Action::Scroll && view_->travel > 0) {
+            const int distance = point.y - view_->top - 4 - dragOffset_;
+            scroll(MulDiv(distance, int(filtered_.size()) - view_->capacity, view_->travel));
+            return 0;
+        }
+        const auto next = hit(point);
+        if (next != hover_) {
+            hover_ = next;
+            TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd, 0};
+            TrackMouseEvent(&track);
+            invalidate();
+        }
+        return 0;
+    }
+    case WM_MOUSELEAVE:
+        hover_ = {};
+        invalidate();
+        return 0;
+    case WM_LBUTTONDOWN:
+        SetFocus(hwnd);
+        point = logical(point);
+        pressed_ = hit(point);
+        if (pressed_.action == Action::Scroll)
+            dragOffset_ = point.y - view_->thumbY;
+        if (pressed_.action != Action::None)
+            SetCapture(hwnd);
+        return 0;
+    case WM_CAPTURECHANGED:
+        pressed_ = {};
+        return 0;
+    case WM_LBUTTONUP: {
+        const auto previous = pressed_;
+        if (GetCapture() == hwnd)
+            ReleaseCapture();
+        pressed_ = {};
+        if (previous == hit(logical(point)))
+            activate(previous);
+        return 0;
+    }
+    case WM_CONTEXTMENU: {
+        if (reinterpret_cast<HWND>(wp) == search_)
+            break;
+        if (busy_ || !search_)
+            return 0;
+        if (lp == -1) {
+            for (int i = 0; i < int(filtered_.size()); ++i)
+                if (items_[filtered_[i]].key == selected_) {
+                    select(i);
+                    point = {MulDiv(side + 125, dpi_, 96),
+                             MulDiv(view_->top + (i - first_) * rowHeight + 30, dpi_, 96)};
+                    ClientToScreen(hwnd, &point);
+                    menu(i, point);
+                    break;
+                }
+        } else {
+            POINT local = point;
+            ScreenToClient(hwnd, &local);
+            const auto t = hit(logical(local));
+            if (t.action == Action::Row || t.action == Action::More || t.action == Action::Open)
+                menu(t.index, point);
+        }
+        return 0;
+    }
+    case WM_CLOSE:
+        ShowWindow(hwnd, SW_HIDE);
+        return 0;
+    case WM_SHOWWINDOW:
+        if (!wp)
+            graphics_->release();
+        else
+            invalidate();
+        break;
+    case WM_NCDESTROY:
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        window_ = search_ = nullptr;
+        break;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+LRESULT CALLBACK Dashboard::windowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) noexcept {
+    auto* self = reinterpret_cast<Dashboard*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (msg == WM_NCCREATE) {
+        self = static_cast<Dashboard*>(reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+        self->window_ = hwnd;
+    }
+    if (!self)
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    try {
+        return self->handleMessage(hwnd, msg, wp, lp);
+    } catch (...) {
+        if (msg == WM_PAINT) {
+            self->graphics_->release();
+            ShowWindow(hwnd, SW_HIDE);
+        }
+        MessageBoxW(nullptr, L"Could not update the dashboard. You can reopen it from the tray.", L"Yeet",
+                    MB_ICONWARNING);
+        return 0;
+    }
+}
+} // namespace yeet

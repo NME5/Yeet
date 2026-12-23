@@ -1,0 +1,112 @@
+#pragma once
+#include "../core/ConfigManager.h"
+#include "../core/ServiceManager.h"
+#include <memory>
+#include <thread>
+
+namespace yeet {
+inline constexpr UINT dashboardOperationFinishedMessage = WM_APP + 22;
+
+class Dashboard {
+  public:
+    Dashboard(HINSTANCE instance, ServiceManager& services) noexcept;
+    ~Dashboard();
+    Dashboard(const Dashboard&) = delete;
+    Dashboard& operator=(const Dashboard&) = delete;
+
+    bool show();
+    void refresh();
+    void setSites(std::vector<ProjectSite> sites);
+    bool busy() const noexcept { return busy_; }
+    void setNotificationWindow(HWND window) noexcept { notificationWindow_ = window; }
+    void waitForOperation();
+    bool translate(const MSG& message);
+
+  private:
+    enum class Page {
+        Overview,
+        Services,
+        Sites,
+        Databases,
+        Settings
+    };
+    enum class Action {
+        None,
+        Navigate,
+        Back,
+        Forward,
+        Refresh,
+        Inspector,
+        Search,
+        Clear,
+        Minimize,
+        Maximize,
+        Close,
+        Folder,
+        StartAll,
+        StopAll,
+        Row,
+        Toggle,
+        Restart,
+        More,
+        Open,
+        Reveal,
+        Scroll,
+        Report
+    };
+    struct Target {
+        Action action = Action::None;
+        int index = 0;
+        bool operator==(const Target&) const = default;
+    };
+    struct Item {
+        std::wstring key, name, type, version, address, port, pid;
+        std::filesystem::path directory;
+        bool site = false, running = false;
+        std::wstring error;
+    };
+    struct View;
+    struct Graphics;
+    static LRESULT CALLBACK windowProc(HWND, UINT, WPARAM, LPARAM) noexcept;
+    LRESULT handleMessage(HWND, UINT, WPARAM, LPARAM);
+    void theme();
+    void resize();
+    void paint();
+    void invalidate();
+    void filter();
+    void navigate(Page page, bool remember = true);
+    void select(int row);
+    void scroll(int first);
+    Target hit(POINT point) const;
+    void activate(Target target);
+    void menu(int row, POINT screen);
+    void open(const std::wstring& path);
+    void beginOperation(Operation operation, std::wstring service, std::wstring version = {});
+    void finishOperation();
+
+    HINSTANCE instance_;
+    ServiceManager& services_;
+    HWND window_ = nullptr, notificationWindow_ = nullptr, search_ = nullptr;
+    ATOM windowClass_ = 0;
+    HFONT searchFont_ = nullptr;
+    HBRUSH searchBrush_ = nullptr;
+    UINT dpi_ = 96;
+    bool dark_ = false, mica_ = false, inspector_ = true;
+    std::unique_ptr<Graphics> graphics_;
+    std::unique_ptr<View> view_;
+    std::filesystem::path root_;
+    AppSettings settings_;
+    std::vector<Item> items_;
+    std::vector<ProjectSite> sites_;
+    std::vector<int> filtered_;
+    Page page_ = Page::Services;
+    std::vector<Page> back_, forward_;
+    std::wstring selected_, query_, message_, report_;
+    Target hover_, pressed_;
+    int first_ = 0, wheel_ = 0, dragOffset_ = 0;
+    bool busy_ = false;
+    std::wstring busyService_, progress_;
+    std::thread operationThread_;
+    ServiceResult result_{};
+};
+} // namespace yeet

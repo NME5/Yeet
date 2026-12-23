@@ -1,4 +1,5 @@
 #include "Tray.h"
+#include "../../resources/resource.h"
 #include "../core/ConfigManager.h"
 #include "../core/Log.h"
 
@@ -9,6 +10,7 @@ namespace yeet {
 namespace {
 constexpr wchar_t windowClassName[] = L"Yeet.TrayWindow";
 constexpr UINT trayMessage = WM_APP + 1;
+constexpr UINT openDashboardMessage = WM_APP + 4;
 constexpr UINT siteChangedMessage = WM_APP + 2;
 constexpr UINT serviceExitMessage = WM_APP + 3;
 constexpr UINT startCommand = 1001;
@@ -25,6 +27,7 @@ constexpr UINT rescanCommand = 1008;
 constexpr UINT openConfigCommand = 1009;
 constexpr UINT openLogsCommand = 1010;
 constexpr UINT openHostsCommand = 1011;
+constexpr UINT openDashboardCommand = 1012;
 
 void reportError(HWND window, const wchar_t* operation, DWORD code) {
     const std::wstring text = std::wstring(operation) + L"\n\n" + win32Error(code);
@@ -33,7 +36,7 @@ void reportError(HWND window, const wchar_t* operation, DWORD code) {
 } // namespace
 
 Tray::Tray(HINSTANCE instance, ServiceManager& services) noexcept
-    : instance_(instance), services_(services) {}
+    : instance_(instance), services_(services), dashboard_(instance, services) {}
 
 Tray::~Tray() {
     removeIcon();
@@ -42,6 +45,7 @@ Tray::~Tray() {
 }
 
 int Tray::run() {
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     instanceMutex_.reset(CreateMutexW(nullptr, FALSE, L"Local\\Yeet.Tray.0D66E6ED-3A3B-447E-8673-0182683A5238"));
     const DWORD mutexError = GetLastError();
     if (!instanceMutex_) {
@@ -50,7 +54,7 @@ int Tray::run() {
     }
     if (mutexError == ERROR_ALREADY_EXISTS) {
         const HWND existing = FindWindowW(windowClassName, L"Yeet");
-        if (existing) PostMessageW(existing, trayMessage, 1, MAKELPARAM(WM_CONTEXTMENU, 1));
+        if (existing) PostMessageW(existing, openDashboardMessage, 0, 0);
         return 0;
     }
 
@@ -77,12 +81,14 @@ int Tray::run() {
         return 1;
     }
     services_.setNotificationWindow(window_);
+    dashboard_.setNotificationWindow(window_);
     icon_.cbSize = sizeof(icon_);
     icon_.hWnd = window_;
     icon_.uID = 1;
     icon_.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
     icon_.uCallbackMessage = trayMessage;
-    icon_.hIcon = LoadIconW(nullptr, IDI_APPLICATION); // Shared icon; no DestroyIcon.
+    icon_.hIcon = static_cast<HICON>(LoadImageW(instance_, MAKEINTRESOURCEW(IDI_YEET), IMAGE_ICON,
+        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED));
     if (!icon_.hIcon) {
         reportError(window_, L"Could not load the notification icon.", GetLastError());
         return 1;
@@ -95,12 +101,13 @@ int Tray::run() {
         const auto appDirectory = std::filesystem::path(std::wstring_view(module, moduleLength)).parent_path();
         std::error_code ignored;
         std::filesystem::create_directories(appDirectory / L"www", ignored);
-        ConfigManager::rescan(appDirectory, services_.settings().httpPort,
-            services_.settings().fastcgiPort, services_.settings().tld);
+        dashboard_.setSites(ConfigManager::rescan(appDirectory, services_.settings().httpPort,
+            services_.settings().fastcgiPort, services_.settings().tld));
         DWORD watchError = 0;
         watcher_.start(appDirectory / L"www", [window = window_] { PostMessageW(window, siteChangedMessage, 0, 0); }, watchError);
     }
     if (services_.settings().autoStart) showResult(window_, services_.startAll());
+    if (!dashboard_.show()) reportError(window_, L"Could not open the Yeet dashboard.", GetLastError());
 
     MSG message{};
     for (;;) {
@@ -110,6 +117,7 @@ int Tray::run() {
             return 1;
         }
         if (result == 0) return static_cast<int>(message.wParam);
+        if (dashboard_.translate(message)) continue;
         TranslateMessage(&message);
         DispatchMessageW(&message);
     }
@@ -147,6 +155,10 @@ void Tray::showResult(HWND window, ServiceResult result) const {
 }
 
 void Tray::showMenu(HWND window) {
+    if (dashboard_.busy()) {
+        showResult(window, {1, L"Yeet is starting or stopping services. Please wait for the dashboard action to finish."});
+        return;
+    }
     UniqueMenu menu(CreatePopupMenu());
     wchar_t module[32768]{};
     const DWORD moduleLength = GetModuleFileNameW(nullptr, module, static_cast<DWORD>(std::size(module)));
@@ -212,6 +224,7 @@ void Tray::showMenu(HWND window) {
     AppendMenuW(toolsMenu.get(), MF_STRING, openConfigCommand, L"Open Yeet Config");
     AppendMenuW(toolsMenu.get(), MF_STRING, openLogsCommand, L"Open Logs Folder");
     if (!menu ||
+        !AppendMenuW(menu.get(), MF_STRING, openDashboardCommand, L"Open Yeet") ||
         !AppendMenuW(menu.get(), MF_STRING, startCommand, L"Start Services") ||
         !AppendMenuW(menu.get(), MF_STRING, stopCommand, L"Stop Services") ||
         !AppendMenuW(menu.get(), MF_STRING, restartCommand, L"Restart Services") ||
@@ -245,9 +258,12 @@ void Tray::showMenu(HWND window) {
         position.x, position.y, window, nullptr));
     PostMessageW(window, WM_NULL, 0, 0); // Allow dismissal when clicking outside the menu.
     switch (command) {
-    case startCommand: showResult(window, services_.startAll()); break;
-    case stopCommand: showResult(window, services_.stopAll()); break;
-    case restartCommand: showResult(window, services_.restartAll()); break;
+    case openDashboardCommand:
+        if (!dashboard_.show()) reportError(window, L"Could not open the Yeet dashboard.", GetLastError());
+        break;
+    case startCommand: showResult(window, services_.startAll()); dashboard_.refresh(); break;
+    case stopCommand: showResult(window, services_.stopAll()); dashboard_.refresh(); break;
+    case restartCommand: showResult(window, services_.restartAll()); dashboard_.refresh(); break;
     case statusCommand: showResult(window, services_.status()); break;
     case openWwwCommand: {
         wchar_t currentModule[32768]{};
@@ -267,8 +283,8 @@ void Tray::showMenu(HWND window) {
     case rescanCommand: {
         const auto registry = services_.rescan();
         if (registry.exitCode) { showResult(window, registry); break; }
-        if (!appDirectory.empty()) ConfigManager::rescan(appDirectory, services_.settings().httpPort,
-            services_.settings().fastcgiPort, services_.settings().tld);
+        if (!appDirectory.empty()) dashboard_.setSites(ConfigManager::rescan(appDirectory, services_.settings().httpPort,
+            services_.settings().fastcgiPort, services_.settings().tld));
         const auto reload = services_.reloadNginx();
         showResult(window, {reload.exitCode, registry.message + L"\n" + reload.message});
         break;
@@ -301,10 +317,12 @@ void Tray::showMenu(HWND window) {
     }
     for (const auto& action : actions) if (command == action.id) {
         showResult(window, services_.command(action.operation, action.service));
+        dashboard_.refresh();
         break;
     }
     for (const auto& version : versions) if (command == version.id) {
         showResult(window, services_.switchVersion(version.service, version.version));
+        dashboard_.refresh();
         break;
     }
     if (command >= quickSiteCommand && command < quickSiteCommand + sites.size()) {
@@ -316,6 +334,17 @@ void Tray::showMenu(HWND window) {
 }
 
 LRESULT Tray::handleMessage(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (message == dashboardOperationFinishedMessage) {
+        if (siteChangePending_) {
+            siteChangePending_ = false;
+            PostMessageW(window, siteChangedMessage, 0, 0);
+        }
+        return 0;
+    }
+    if (message == openDashboardMessage) {
+        if (!dashboard_.show()) reportError(window, L"Could not open the Yeet dashboard.", GetLastError());
+        return 0;
+    }
     if (message == taskbarCreated_) {
         iconAdded_ = false; // Explorer lost all previous notification icons.
         if (!addIcon()) {
@@ -325,12 +354,17 @@ LRESULT Tray::handleMessage(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         return 0;
     }
     if (message == siteChangedMessage) {
+        if (dashboard_.busy()) {
+            siteChangePending_ = true;
+            return 0;
+        }
         wchar_t currentModule[32768]{};
         const DWORD length = GetModuleFileNameW(nullptr, currentModule, static_cast<DWORD>(std::size(currentModule)));
         if (length && length < std::size(currentModule)) {
             const auto appDirectory = std::filesystem::path(std::wstring_view(currentModule, length)).parent_path();
             const auto sites = ConfigManager::rescan(appDirectory, services_.settings().httpPort,
                 services_.settings().fastcgiPort, services_.settings().tld);
+            dashboard_.setSites(sites);
             logEvent(L"www project discovery completed");
             const auto reload = services_.reloadNginx();
             icon_.uFlags = NIF_INFO;
@@ -346,6 +380,7 @@ LRESULT Tray::handleMessage(HWND window, UINT message, WPARAM wParam, LPARAM lPa
     }
     if (message == serviceExitMessage) {
         logEvent(L"managed service process exited");
+        dashboard_.refresh();
         icon_.uFlags = NIF_INFO;
         wcscpy_s(icon_.szInfoTitle, L"Yeet service stopped");
         wcscpy_s(icon_.szInfo, L"A managed process exited. Open Status to inspect the service.");
@@ -359,9 +394,10 @@ LRESULT Tray::handleMessage(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         if (HIWORD(lParam) != icon_.uID) return 0;
         if (LOWORD(lParam) == WM_CONTEXTMENU) showMenu(window);
         else if (LOWORD(lParam) == NIN_SELECT || LOWORD(lParam) == NIN_KEYSELECT)
-            showResult(window, services_.status());
+            if (!dashboard_.show()) reportError(window, L"Could not open the Yeet dashboard.", GetLastError());
         return 0;
     case WM_CLOSE:
+        dashboard_.waitForOperation();
         if (!servicesStopped_) {
             const auto stopped = services_.shutdown();
             if (stopped.exitCode == 2) { showResult(window, stopped); return 0; }
@@ -373,6 +409,7 @@ LRESULT Tray::handleMessage(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         return TRUE;
     case WM_ENDSESSION:
         if (wParam) {
+            dashboard_.waitForOperation();
             const auto stopped = services_.shutdown();
             servicesStopped_ = true;
             if (stopped.exitCode) logEvent(L"session ended while service shutdown was incomplete");
@@ -381,6 +418,7 @@ LRESULT Tray::handleMessage(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         return 0;
     case WM_DESTROY:
         watcher_.stop();
+        dashboard_.waitForOperation();
         if (!servicesStopped_) {
             const auto stopped = services_.shutdown();
             servicesStopped_ = true;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../core/ServiceManager.h"
+#include "Dashboard.h"
 #include "../core/Win32.h"
 #include "../core/FileWatcher.h"
 #include <shellapi.h>
@@ -24,6 +25,7 @@ private:
 
     HINSTANCE instance_;
     ServiceManager& services_;
+    Dashboard dashboard_;
     UniqueHandle instanceMutex_;
     HWND window_ = nullptr;
     ATOM windowClass_ = 0;
@@ -31,6 +33,7 @@ private:
     NOTIFYICONDATAW icon_{};
     bool iconAdded_ = false;
     bool servicesStopped_ = false;
+    bool siteChangePending_ = false;
     FileWatcher watcher_;
 };
 

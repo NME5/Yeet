@@ -23,6 +23,7 @@ add_executable(yeet WIN32
     src/core/ServiceRuntime.cpp
     src/core/PhpService.cpp
     src/ui/Tray.cpp
+    src/ui/Dashboard.cpp
 )
 target_compile_features(yeet PRIVATE cxx_std_20)
 set_target_properties(yeet PROPERTIES
@@ -37,7 +38,7 @@ target_compile_definitions(yeet PRIVATE
 target_compile_options(yeet PRIVATE /W4 /permissive- /utf-8 /EHsc
     $<$<CONFIG:Release>:/O2;/GL>)
 target_link_options(yeet PRIVATE $<$<CONFIG:Release>:/LTCG>)
-target_link_libraries(yeet PRIVATE user32 shell32 advapi32 iphlpapi ws2_32)
+target_link_libraries(yeet PRIVATE user32 shell32 advapi32 iphlpapi ws2_32 d2d1 dwrite dwmapi)
 add_executable(yeet_hosts_helper WIN32 src/hosts_helper.cpp)
 set_target_properties(yeet_hosts_helper PROPERTIES
     OUTPUT_NAME "yeet-hosts-helper"

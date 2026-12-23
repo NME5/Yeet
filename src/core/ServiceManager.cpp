@@ -197,6 +197,15 @@ ServiceResult ServiceManager::command(Operation operation, std::wstring_view nam
         if (operation == Operation::Stop) return result;
     }
     for (auto& service : services_) {
+        // Start all also works when part of the stack is already up.
+        if (operation == Operation::Start && services_.size() > 1) {
+            const auto state = service.runtime->execute(Operation::Status);
+            if (state.exitCode == 0 && activeStatus(state.message)) {
+                if (!result.message.empty()) result.message += L"\n";
+                result.message += state.message;
+                continue;
+            }
+        }
         const auto action = operation == Operation::Restart ? Operation::Start : operation;
         if (!apply(service, action) && action == Operation::Start) {
             result.message += L"\nStartup incomplete; already-running services were left running.";

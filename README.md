@@ -4,8 +4,8 @@ Yeet is a small native Windows tool for running local web development services. 
 
 ## Current features
 
-- Win32 tray app, single-instance launch, Explorer restart recovery, and menu actions for the stack and individual services.
-- CLI commands: `--help`, `--version`, `start`, `stop`, `restart`, and `status`. Running `yeet.exe` with no arguments opens the tray app.
+- Native Win32 dashboard with Overview, Services, Sites, Databases, and Settings pages. Dashboard service actions run asynchronously and show a busy state while active; the tray remains available for quick access, single-instance launch, and Explorer restart recovery.
+- CLI commands: `--help`, `--version`, `start`, `stop`, `restart`, and `status`. Running `yeet.exe` with no arguments opens Services and adds a tray icon.
 - Native process launch with explicit working directories, Job Objects, suspended assignment before resume, optional child environment overrides, and per-service stdout/stderr logs.
 - Asynchronous process exit notifications from registered thread-pool waits; the tray remains idle without polling.
 - Nginx validation before start and reload, graceful `nginx -s quit`, PID and process-creation identity checks, and PHP FastCGI listener checks.
@@ -28,11 +28,11 @@ ctest --test-dir build -C Release --output-on-failure
 
 Release uses C++20, Unicode Win32 APIs, `/MT`, `/O2`, `/GL`, and `/LTCG`. The build produces `build\Release\yeet.exe` and the separate elevated helper `build\Release\yeet-hosts-helper.exe`. The helper requests UAC only when the tray's Hosts tool is used.
 
-The current Release build is about **455 KiB** for `yeet.exe` and **144 KiB** for the hosts helper. Compiler and linker versions can change these sizes.
+The dashboard uses Direct2D and DirectWrite. It follows the Windows app theme and uses a solid sidebar when the Windows backdrop is unavailable.
 
 ## Try the app
 
-The build copies a default `yeet.ini` and site template beside the executable. If local runtime folders exist under the project `bin/`, the build stages them beside the executable too. Run the tray app with no arguments, or use its CLI:
+The build copies a default `yeet.ini` and site template beside the executable. If local runtime folders exist under the project `bin/`, the build stages them beside the executable too. Run Yeet with no arguments to open the dashboard; closing its window hides it to the tray. You can also use the tray menu or CLI:
 
 ```powershell
 .\build\Release\yeet.exe --help
@@ -41,6 +41,10 @@ The build copies a default `yeet.ini` and site template beside the executable. I
 .\build\Release\yeet.exe stop nginx
 .\build\Release\yeet.exe
 ```
+
+Select a service to inspect its port, version and process ID. Right-click a row or use its (…) menu to start, stop, restart or switch versions. Start all skips running services. The inspector hides automatically in smaller windows. In Sites, select a project and use Open in browser. Local domains need the hosts entries described below.
+
+Use Ctrl+F to search the current list, Esc to clear it, the arrow keys to select a row and Enter to open the selected site or service menu. F5 refreshes service status. Alt+Left and Alt+Right navigate history.
 
 To try real services, put complete Windows distributions in the layout below. A single flat runtime is supported too, such as `bin\nginx\nginx.exe` or `bin\php\php-cgi.exe`.
 
