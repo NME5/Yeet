@@ -81,7 +81,10 @@ int runCli(int argc, wchar_t* const* argv, ServiceManager* services) {
         bool valid = true;
         if (argc == 3) {
             const std::wstring_view second(argv[2]);
-            if (isServiceCommand(command)) {
+            if (command == L"--help" || command == L"-h" || command == L"--version") {
+                valid = false;
+                result = {2, L"Invalid option arguments. The --help option does not accept a service name, and --version takes no arguments."};
+            } else if (isServiceCommand(command)) {
                 service = second;
             } else if (!command.empty() && command.front() != L'-' && isServiceCommand(second)) {
                 service = command;
@@ -90,7 +93,7 @@ int runCli(int argc, wchar_t* const* argv, ServiceManager* services) {
                 valid = false;
                 result = {2, L"Expected '<command> <service>' or '<service> <command>'. Use yeet --help for usage."};
             }
-            if (service.empty()) {
+            if (valid && service.empty()) {
                 valid = false;
                 result = {2, L"A service name is required. Use yeet --help for usage."};
             }
