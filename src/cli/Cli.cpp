@@ -72,33 +72,53 @@ bool writeCli(std::wstring_view message, bool error) {
 int runCli(int argc, wchar_t* const* argv, ServiceManager* services) {
     ServiceResult result{2, L"Expected a command and optional service name. Use yeet --help for usage."};
     if (argc == 2 || argc == 3) {
-        result = {2, L"Unknown command. Use yeet --help for usage."};
-        const std::wstring_view command(argv[1]);
-        const bool serviceCommand = command == L"start" || command == L"stop" ||
-            command == L"restart" || command == L"status";
-        if (argc == 3 && !serviceCommand) {
-            result = {2, L"This command does not accept a service name. Use yeet --help for usage."};
-        } else if (command == L"--help" || command == L"-h") {
+        std::wstring_view command(argv[1]);
+        std::wstring_view service;
+        const auto isServiceCommand = [](std::wstring_view value) {
+            return value == L"start" || value == L"stop" ||
+                value == L"restart" || value == L"status";
+        };
+        bool valid = true;
+        if (argc == 3) {
+            const std::wstring_view second(argv[2]);
+            if (isServiceCommand(command)) {
+                service = second;
+            } else if (!command.empty() && command.front() != L'-' && isServiceCommand(second)) {
+                service = command;
+                command = second;
+            } else {
+                valid = false;
+                result = {2, L"Expected '<command> <service>' or '<service> <command>'. Use yeet --help for usage."};
+            }
+            if (service.empty()) {
+                valid = false;
+                result = {2, L"A service name is required. Use yeet --help for usage."};
+            }
+        }
+        if (valid && (command == L"--help" || command == L"-h") && argc == 2) {
             result = {0,
-                L"Usage: yeet [command [service]]\n\n"
+                L"Usage: yeet [command [service] | service command]\n\n"
                 L"  (no command)  Launch the notification-area application\n"
                 L"  start         Start configured services\n"
                 L"  stop          Stop configured services\n"
                 L"  restart       Restart configured services\n"
                 L"  status        Show each configured service and PID\n"
-                L"  <command> <service>  Control one installed service\n"
+                L"  <command> <service>  Control one service (e.g. yeet start mysql)\n"
+                L"  <service> <command>  Control one service (e.g. yeet mysql start)\n"
                 L"  --help, -h    Show this help\n"
                 L"  --version     Show version\n\n"
                 L"Exit codes: 0 success, 1 runtime/output failure, 2 invalid arguments."};
-        } else if (command == L"--version") result = {0, L"Yeet " YEET_VERSION};
-        else if (services && serviceCommand) {
+        } else if (valid && argc == 2 && command == L"--version") {
+            result = {0, L"Yeet " YEET_VERSION};
+        } else if (valid && services && isServiceCommand(command)) {
             const auto operation = command == L"start" ? Operation::Start : command == L"stop" ? Operation::Stop :
                 command == L"restart" ? Operation::Restart : Operation::Status;
-            result = services->command(operation, argc == 3 ? std::wstring_view(argv[2]) : std::wstring_view{});
+            result = services->command(operation, service);
+        } else if (valid) {
+            result = {2, L"Unknown command. Use yeet --help for usage."};
         }
     }
     if (!writeCli(result.message, result.exitCode != 0)) return 1;
     return result.exitCode;
 }
-
 } // namespace yeet
