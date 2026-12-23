@@ -130,6 +130,15 @@ CLI commands are short-lived and must leave services running after the command e
 
 Hosts editing is isolated in `yeet-hosts-helper.exe`, which has a require-administrator manifest. Nginx, PHP, database processes, the tray, and normal CLI commands run with the user's standard permissions.
 
+
+## Future ideas
+
+These are possible follow-up features, not current behavior. Yeet will keep `www/` as its shared project directory; project-local configuration would be optional.
+
+- Optional per-project `yeet.json` settings for a document root such as `public/`, a PHP version, or a local hostname. Projects without this file would continue using the current `www/` defaults.
+- A guided database setup flow for initializing a selected database, setting credentials, and showing the connection details an app needs.
+- Optional runtime download and update support, with the user choosing which versions and database services to install.
+- Local HTTPS setup for generated project hostnames.
 ## Verification and limits
 
 CTest covers the CLI, default INI handling, runtime scanning, numeric version selection, port conflicts, process identity and handle ownership, restricted stdout/stderr inheritance, kill-on-job-close behavior, and real Nginx/PHP integration when those local distributions are installed. The real-runtime tests report `SKIP` when the binaries are absent; they do not download dependencies.
