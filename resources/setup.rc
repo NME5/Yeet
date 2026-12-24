@@ -1,0 +1,2 @@
+#include "resource.h"
+IDB_SETUP_BANNER BITMAP "setup-banner.bmp"

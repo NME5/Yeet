@@ -52,6 +52,7 @@ target_link_options(yeet_hosts_helper PRIVATE "/MANIFESTUAC:level='requireAdmini
 target_link_libraries(yeet_hosts_helper PRIVATE user32 shell32)
 add_executable(yeet_setup WIN32
     resources/yeet.rc
+    resources/setup.rc
     src/installer/Setup.cpp
 )
 set_target_properties(yeet_setup PROPERTIES
@@ -60,10 +61,24 @@ set_target_properties(yeet_setup PROPERTIES
     MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
 )
 target_compile_features(yeet_setup PRIVATE cxx_std_20)
-target_compile_definitions(yeet_setup PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 WINVER=0x0A00)
+target_compile_definitions(yeet_setup PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 WINVER=0x0A00 YEET_VERSION=L"0.6.0")
 target_compile_options(yeet_setup PRIVATE /W4 /permissive- /utf-8 /EHsc)
-target_link_libraries(yeet_setup PRIVATE user32 shell32 comctl32 ole32)
-add_dependencies(yeet_setup yeet yeet_hosts_helper)
+target_link_libraries(yeet_setup PRIVATE user32 shell32 advapi32 comctl32 ole32)
+add_executable(yeet_uninstall WIN32
+    resources/yeet.rc
+    resources/setup.rc
+    src/installer/Setup.cpp
+)
+set_target_properties(yeet_uninstall PROPERTIES
+    OUTPUT_NAME "yeet-uninstall"
+    CXX_EXTENSIONS OFF
+    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+)
+target_compile_features(yeet_uninstall PRIVATE cxx_std_20)
+target_compile_definitions(yeet_uninstall PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 WINVER=0x0A00 YEET_VERSION=L"0.6.0" YEET_UNINSTALLER)
+target_compile_options(yeet_uninstall PRIVATE /W4 /permissive- /utf-8 /EHsc)
+target_link_libraries(yeet_uninstall PRIVATE user32 shell32 advapi32 comctl32 ole32)
+add_dependencies(yeet_setup yeet yeet_hosts_helper yeet_uninstall)
 add_custom_command(TARGET yeet POST_BUILD
     COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:yeet>/config/templates"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:yeet>/resources"
@@ -88,7 +103,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/bin")
     )
 endif()
 
-install(TARGETS yeet yeet_hosts_helper yeet_setup RUNTIME DESTINATION .)
+install(TARGETS yeet yeet_hosts_helper yeet_setup yeet_uninstall RUNTIME DESTINATION .)
 install(FILES yeet.ini DESTINATION .)
 install(FILES
     resources/nginx.conf.example
