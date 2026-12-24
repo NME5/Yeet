@@ -15,6 +15,7 @@ Yeet is a small native Windows tool for running local web development services. 
 - Runtime discovery and version switching for Nginx, PHP, MySQL, MariaDB, and PostgreSQL.
 - INI settings for versions, ports, local domain suffix, and tray auto-start.
 - Manual first-run database initialization messages. Database shutdown uses `mysqladmin shutdown` or `pg_ctl stop -m fast`; Yeet does not force-kill a database after a failed graceful stop.
+- Native Win32 installer wizard with a selectable Yeet folder. It preserves an existing `yeet.ini`, projects, and database data when updating an existing Yeet folder.
 
 ## Build
 
@@ -26,7 +27,9 @@ cmake --build build --config Release
 ctest --test-dir build -C Release --output-on-failure
 ```
 
-Release uses C++20, Unicode Win32 APIs, `/MT`, `/O2`, `/GL`, and `/LTCG`. The build produces `build\Release\yeet.exe` and the separate elevated helper `build\Release\yeet-hosts-helper.exe`. The helper requests UAC only when the tray's Hosts tool is used.
+Release uses C++20, Unicode Win32 APIs, `/MT`, `/O2`, `/GL`, and `/LTCG`. The build produces `build\Release\yeet.exe`, `build\Release\yeet-hosts-helper.exe`, and `build\Release\yeet-setup.exe`. The helper requests UAC only when the tray's Hosts tool is used.
+
+To create an install package, run `cmake --install build --config Release --prefix build\package`. Keep the full package folder together and run `yeet-setup.exe`. The wizard defaults to `%USERPROFILE%\Yeet` and lets you browse to another folder. It installs the Yeet executables and templates. To include local runtimes from `bin/`, configure with `-DYEET_PACKAGE_RUNTIMES=ON`; otherwise they can be added later. Setup does not download runtimes. The selected folder becomes the Yeet root containing `bin`, `config`, `www`, `data`, and `logs`.
 
 The dashboard uses Direct2D and DirectWrite. It follows the Windows app theme and uses a solid sidebar when the Windows backdrop is unavailable.
 

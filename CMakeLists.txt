@@ -1,6 +1,7 @@
 cmake_minimum_required(VERSION 3.24)
 project(Yeet VERSION 0.6.0 LANGUAGES CXX)
 enable_language(RC)
+option(YEET_PACKAGE_RUNTIMES "Include local bin runtime folders in the installed package" OFF)
 
 if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR "Yeet requires MSVC targeting x64 Windows.")
@@ -49,13 +50,34 @@ target_compile_definitions(yeet_hosts_helper PRIVATE UNICODE _UNICODE WIN32_LEAN
 target_compile_options(yeet_hosts_helper PRIVATE /W4 /permissive- /utf-8 /EHsc)
 target_link_options(yeet_hosts_helper PRIVATE "/MANIFESTUAC:level='requireAdministrator' uiAccess='false'")
 target_link_libraries(yeet_hosts_helper PRIVATE user32 shell32)
+add_executable(yeet_setup WIN32
+    resources/yeet.rc
+    src/installer/Setup.cpp
+)
+set_target_properties(yeet_setup PROPERTIES
+    OUTPUT_NAME "yeet-setup"
+    CXX_EXTENSIONS OFF
+    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+)
+target_compile_features(yeet_setup PRIVATE cxx_std_20)
+target_compile_definitions(yeet_setup PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 WINVER=0x0A00)
+target_compile_options(yeet_setup PRIVATE /W4 /permissive- /utf-8 /EHsc)
+target_link_libraries(yeet_setup PRIVATE user32 shell32 comctl32 ole32)
+add_dependencies(yeet_setup yeet yeet_hosts_helper)
 add_custom_command(TARGET yeet POST_BUILD
     COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:yeet>/config/templates"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:yeet>/resources"
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different
         "${CMAKE_CURRENT_SOURCE_DIR}/yeet.ini" "$<TARGET_FILE_DIR:yeet>/yeet.ini"
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different
         "${CMAKE_CURRENT_SOURCE_DIR}/config/templates/site.conf.tpl"
         "$<TARGET_FILE_DIR:yeet>/config/templates/site.conf.tpl"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/resources/nginx.conf.example"
+        "$<TARGET_FILE_DIR:yeet>/resources/nginx.conf.example"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/resources/php.ini.example"
+        "$<TARGET_FILE_DIR:yeet>/resources/php.ini.example"
     VERBATIM
 )
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/bin")
@@ -64,6 +86,18 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/bin")
             "${CMAKE_CURRENT_SOURCE_DIR}/bin" "$<TARGET_FILE_DIR:yeet>/bin"
         VERBATIM
     )
+endif()
+
+install(TARGETS yeet yeet_hosts_helper yeet_setup RUNTIME DESTINATION .)
+install(FILES yeet.ini DESTINATION .)
+install(FILES
+    resources/nginx.conf.example
+    resources/php.ini.example
+    DESTINATION resources
+)
+install(FILES config/templates/site.conf.tpl DESTINATION config/templates)
+if(YEET_PACKAGE_RUNTIMES AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/bin")
+    install(DIRECTORY bin/ DESTINATION bin)
 endif()
 
 include(CTest)
