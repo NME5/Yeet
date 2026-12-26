@@ -16,7 +16,7 @@
 
 ## Quick start
 
-1. Run `yeet-setup.exe`, choose an install folder, and leave Add Yeet to PATH and Create a Desktop shortcut checked. The default is `C:\Yeet`.
+1. Download and run the Windows x64 setup from [Releases](https://github.com/NME5/Yeet/releases). It opens the Yeet install wizard; the default folder is `C:\Yeet`, with PATH and Desktop shortcut enabled by default.
 2. Add your Windows runtime distributions under `bin`. Yeet does not download server runtimes.
 3. Open a new CMD or PowerShell window. Run `yeet` with no arguments to open the dashboard and tray app.
 
@@ -50,6 +50,8 @@ ctest --test-dir build -C Release --output-on-failure
 ```
 
 To include the local `bin` runtimes in the installer package, configure with `-DYEET_PACKAGE_RUNTIMES=ON` before building. See the setup guide for the packaging command.
+
+To build a standalone setup from a package folder or ZIP, install Inno Setup 7 and run [packaging/build-installer.ps1](packaging/build-installer.ps1). The script writes the versioned single-file installer under build/installer.
 
 ## Contributing
 

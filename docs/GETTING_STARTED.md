@@ -4,7 +4,7 @@ Yeet is a native Windows dashboard, tray app, and CLI for local web development 
 
 ## Install and launch
 
-Run `yeet-setup.exe`, choose the install folder, and select phpMyAdmin on the component page if you want it. The default install path is `C:\Yeet`.
+Download and run the Windows x64 setup from [Releases](https://github.com/NME5/Yeet/releases). It opens the Yeet install wizard, where you can choose the install folder and optionally select phpMyAdmin. The default install path is `C:\Yeet`.
 
 The installer adds the Yeet folder to your user PATH and creates a Desktop shortcut by default. Both options can be unchecked on the component page. Open a new CMD or PowerShell window for the PATH change to take effect. The uninstaller removes the Yeet PATH entry and Desktop shortcut.
 
@@ -117,4 +117,4 @@ cmake --build build --config Release
 cmake --install build --config Release --prefix build\package
 ```
 
-Keep the package folder together when running `yeet-setup.exe`. The build and installer do not download runtimes.
+For a single-file installer, install Inno Setup 7 and run packaging/build-installer.ps1 from the repository root with -PackagePath build\package. If that folder is absent, the script uses the matching build/Yeet-v<version>-windows-x64.zip. It creates build/installer/Yeet-Setup-v<version>-x64.exe and launches the existing Yeet install wizard; the custom Yeet uninstaller remains the only uninstall entry. The build and installer do not download runtimes.
