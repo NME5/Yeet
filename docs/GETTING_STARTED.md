@@ -6,14 +6,16 @@ Yeet is a native Windows dashboard, tray app, and CLI for local web development 
 
 Run `yeet-setup.exe`, choose the install folder, and select phpMyAdmin on the component page if you want it. The default install path is `C:\Yeet`.
 
-Run `yeet.exe` with no arguments to open the dashboard. To use the CLI, open PowerShell in the Yeet folder:
+The installer adds the Yeet folder to your user PATH and creates a Desktop shortcut by default. Both options can be unchecked on the component page. Open a new CMD or PowerShell window for the PATH change to take effect. The uninstaller removes the Yeet PATH entry and Desktop shortcut.
+
+Run yeet with no arguments to open the dashboard. From any folder, use the CLI:
 
 ```powershell
-.\yeet.exe --help
-.\yeet.exe status
-.\yeet.exe start
-.\yeet.exe stop nginx
-.\yeet.exe restart mysql
+yeet --help
+yeet status
+yeet start
+yeet stop nginx
+yeet restart mysql
 ```
 
 A service name is optional for `start`, `stop`, and `restart`; without one, the command acts on configured services. Run the tray app when you want its crash cleanup behavior for managed process trees.

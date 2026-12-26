@@ -1,6 +1,7 @@
 #include <windows.h>
 #include <commctrl.h>
 #include <shlobj.h>
+#include <shobjidl.h>
 #include <shellapi.h>
 #include "../../resources/resource.h"
 
@@ -15,6 +16,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <vector>
 
 namespace {
 constexpr wchar_t windowClass[] = L"Yeet.SetupWindow";
@@ -29,6 +31,8 @@ constexpr int idStatus = 107;
 constexpr int idLaunch = 108;
 constexpr int idRemoveData = 109;
 constexpr int idPhpMyAdmin = 110;
+constexpr int idAddToPath = 111;
+constexpr int idDesktopShortcut = 112;
 constexpr int idBack = 201;
 constexpr int idNext = 202;
 constexpr int idInstall = 203;
@@ -97,6 +101,8 @@ struct Installer {
     HWND launch = nullptr;
     HWND removeData = nullptr;
     HWND phpMyAdmin = nullptr;
+    HWND addToPath = nullptr;
+    HWND desktopShortcut = nullptr;
     HWND back = nullptr;
     HWND next = nullptr;
     HWND install = nullptr;
@@ -116,6 +122,8 @@ struct Installer {
     std::wstring workerError;
     bool removeUserData = false;
     bool installPhpMyAdmin = false;
+    bool addYeetToPath = true;
+    bool createDesktopShortcut = true;
     bool phpMyAdminAvailable = false;
 };
 
@@ -132,6 +140,123 @@ std::wstring errorText(DWORD code) {
 
 [[noreturn]] void fail(const std::wstring& message) {
     throw message;
+}
+
+std::wstring normalizedPathEntry(std::wstring value) {
+    while (value.size() > 3 && (value.back() == L'\\' || value.back() == L'/')) value.pop_back();
+    return value;
+}
+
+bool samePathEntry(std::wstring_view left, std::wstring_view right) {
+    const auto normalizedLeft = normalizedPathEntry(std::wstring(left));
+    const auto normalizedRight = normalizedPathEntry(std::wstring(right));
+    return CompareStringOrdinal(normalizedLeft.c_str(), -1, normalizedRight.c_str(), -1, TRUE) == CSTR_EQUAL;
+}
+
+void setUserPathEntry(const std::filesystem::path& folder, bool add) {
+    constexpr wchar_t keyPath[] = L"Environment";
+    HKEY key = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, keyPath, 0, nullptr, 0, KEY_QUERY_VALUE | KEY_SET_VALUE,
+        nullptr, &key, nullptr) != ERROR_SUCCESS)
+        fail(L"Could not open your user environment settings.");
+
+    DWORD type = REG_EXPAND_SZ;
+    DWORD bytes = 0;
+    LONG result = RegQueryValueExW(key, L"Path", nullptr, &type, nullptr, &bytes);
+    std::wstring current;
+    if (result == ERROR_SUCCESS && bytes > 0) {
+        if (type != REG_SZ && type != REG_EXPAND_SZ) {
+            RegCloseKey(key);
+            fail(L"Your user PATH value has an unsupported registry type.");
+        }
+        current.resize(bytes / sizeof(wchar_t));
+        result = RegQueryValueExW(key, L"Path", nullptr, &type,
+            reinterpret_cast<BYTE*>(current.data()), &bytes);
+        if (result != ERROR_SUCCESS) {
+            RegCloseKey(key);
+            fail(L"Could not read your user PATH value.");
+        }
+        while (!current.empty() && current.back() == L'\0') current.pop_back();
+    } else if (result != ERROR_FILE_NOT_FOUND && result != ERROR_SUCCESS) {
+        RegCloseKey(key);
+        fail(L"Could not read your user PATH value.");
+    }
+
+    const std::wstring entry = folder.lexically_normal().wstring();
+    std::vector<std::wstring> entries;
+    bool found = false;
+    size_t start = 0;
+    while (!current.empty() && start <= current.size()) {
+        const size_t end = current.find(L';', start);
+        std::wstring value = current.substr(start, end == std::wstring::npos ? end : end - start);
+        const bool isEntry = !value.empty() && samePathEntry(value, entry);
+        if (isEntry) {
+            found = true;
+            if (add) entries.push_back(std::move(value));
+        } else {
+            entries.push_back(std::move(value));
+        }
+        if (end == std::wstring::npos) break;
+        start = end + 1;
+    }
+    if (add && !found) entries.push_back(entry);
+    if ((add && found) || (!add && !found)) {
+        RegCloseKey(key);
+        return;
+    }
+
+    std::wstring updated;
+    bool first = true;
+    for (const auto& value : entries) {
+        if (!first) updated.push_back(L';');
+        first = false;
+        updated += value;
+    }
+    const DWORD outputBytes = static_cast<DWORD>((updated.size() + 1) * sizeof(wchar_t));
+    result = entries.empty() ? RegDeleteValueW(key, L"Path") :
+        RegSetValueExW(key, L"Path", 0, type, reinterpret_cast<const BYTE*>(updated.c_str()), outputBytes);
+    RegCloseKey(key);
+    if (result != ERROR_SUCCESS) fail(L"Could not update your user PATH value.");
+
+    DWORD_PTR ignored = 0;
+    SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, reinterpret_cast<LPARAM>(L"Environment"),
+        SMTO_ABORTIFHUNG, 5000, &ignored);
+}
+
+void setDesktopShortcut(const std::filesystem::path& folder, bool create) {
+    PWSTR desktopText = nullptr;
+    const HRESULT desktopResult = SHGetKnownFolderPath(FOLDERID_Desktop, KF_FLAG_CREATE, nullptr, &desktopText);
+    if (FAILED(desktopResult) || !desktopText) fail(L"Could not locate your Desktop folder.");
+    const auto shortcutPath = std::filesystem::path(desktopText) / L"Yeet.lnk";
+    CoTaskMemFree(desktopText);
+
+    if (!create) {
+        std::error_code error;
+        std::filesystem::remove(shortcutPath, error);
+        if (error) fail(L"Could not remove the Yeet Desktop shortcut.");
+        return;
+    }
+
+    const HRESULT initializeResult = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    if (FAILED(initializeResult)) fail(L"Could not prepare Windows to create the Yeet Desktop shortcut.");
+    IShellLinkW* link = nullptr;
+    HRESULT result = CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER,
+        IID_PPV_ARGS(&link));
+    if (FAILED(result) || !link) {
+        CoUninitialize();
+        fail(L"Could not create the Yeet Desktop shortcut.");
+    }
+    const auto executable = folder / L"yeet.exe";
+    result = link->SetPath(executable.c_str());
+    if (SUCCEEDED(result)) result = link->SetWorkingDirectory(folder.c_str());
+    if (SUCCEEDED(result)) result = link->SetIconLocation(executable.c_str(), 0);
+    IPersistFile* file = nullptr;
+    if (SUCCEEDED(result)) result = link->QueryInterface(IID_PPV_ARGS(&file));
+    if (SUCCEEDED(result)) result = file->Save(shortcutPath.c_str(), TRUE);
+    if (file) file->Release();
+    link->Release();
+    CoUninitialize();
+    if (FAILED(result)) fail(L"Could not save the Yeet Desktop shortcut.");
 }
 
 void registerUninstallEntry(const std::filesystem::path& target) {
@@ -284,7 +409,7 @@ bool isWithin(const std::filesystem::path& child, const std::filesystem::path& p
         parentText.data(), static_cast<int>(parentText.size()), TRUE) == CSTR_EQUAL;
 }
 
-void installPackage(const std::filesystem::path& source, const std::filesystem::path& requestedTarget, bool installPhpMyAdmin) {
+void installPackage(const std::filesystem::path& source, const std::filesystem::path& requestedTarget, bool installPhpMyAdmin, bool addYeetToPath, bool createDesktopShortcut) {
     std::error_code error;
     auto destination = std::filesystem::absolute(requestedTarget, error).lexically_normal();
     if (error || destination.empty() || !destination.has_parent_path())
@@ -332,9 +457,13 @@ void installPackage(const std::filesystem::path& source, const std::filesystem::
         if (error) fail(L"Could not create Yeet's working folders.");
     }
     registerUninstallEntry(destination);
+    setUserPathEntry(destination, addYeetToPath);
+    setDesktopShortcut(destination, createDesktopShortcut);
 }
 
 void removePackage(const std::filesystem::path& root, bool removeUserData) {
+    setUserPathEntry(root, false);
+    setDesktopShortcut(root, false);
     std::error_code error;
     for (const auto& name : {L"yeet.exe", L"yeet-hosts-helper.exe"}) {
         std::filesystem::remove(root / name, error);
@@ -388,7 +517,7 @@ void updateControlFont(Installer& app, int dpi) {
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
         DEFAULT_PITCH | FF_DONTCARE, fontFamily);
     if (!font) return;
-    for (HWND child : {app.location, app.removeData, app.phpMyAdmin, app.launch})
+    for (HWND child : {app.location, app.removeData, app.phpMyAdmin, app.addToPath, app.desktopShortcut, app.launch})
         SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
     if (app.contentFont) DeleteObject(app.contentFont);
     app.contentFont = font;
@@ -410,6 +539,9 @@ void layoutControls(Installer& app) {
     MoveWindow(app.location, left, px(112), width - px(106), px(30), TRUE);
     MoveWindow(app.browse, right - px(96), px(112), px(96), px(30), TRUE);
     MoveWindow(app.hint, left, px(156), width, px(60), TRUE);
+    MoveWindow(app.addToPath, left, px(216), width, px(30), TRUE);
+    MoveWindow(app.phpMyAdmin, left, px(250), width, px(30), TRUE);
+    MoveWindow(app.desktopShortcut, left, px(284), width, px(30), TRUE);
     MoveWindow(app.removeData, left, px(252), width, px(32), TRUE);
     MoveWindow(app.progress, left, px(106), width, px(12), TRUE);
     MoveWindow(app.status, left, px(136), width, px(96), TRUE);
@@ -434,6 +566,8 @@ void setPage(Installer& app, Page page) {
     ShowWindow(app.hint, !uninstallMode && location ? SW_SHOW : SW_HIDE);
     ShowWindow(app.removeData, uninstallMode && welcome ? SW_SHOW : SW_HIDE);
     ShowWindow(app.phpMyAdmin, !uninstallMode && location && app.phpMyAdminAvailable ? SW_SHOW : SW_HIDE);
+    ShowWindow(app.addToPath, !uninstallMode && location ? SW_SHOW : SW_HIDE);
+    ShowWindow(app.desktopShortcut, !uninstallMode && location ? SW_SHOW : SW_HIDE);
     ShowWindow(app.progress, installing ? SW_SHOW : SW_HIDE);
     ShowWindow(app.status, installing || finished ? SW_SHOW : SW_HIDE);
     ShowWindow(app.launch, !uninstallMode && finished ? SW_SHOW : SW_HIDE);
@@ -463,7 +597,10 @@ void setPage(Installer& app, Page page) {
                 ? L"Yeet and its local files were removed. Windows will finish cleanup after restart."
                 : L"Yeet was removed. Your local projects, runtimes and database files were kept.");
         } else {
-            SetWindowTextW(app.status, (L"Installed to: " + app.target.wstring()).c_str());
+            std::wstring message = L"Installed to: " + app.target.wstring();
+            if (app.addYeetToPath) message += L"\r\nOpen a new CMD or PowerShell window to run yeet.";
+            if (app.createDesktopShortcut) message += L"\r\nYeet shortcut added to your Desktop.";
+            SetWindowTextW(app.status, message.c_str());
         }
         SetFocus(app.finish);
     }
@@ -500,6 +637,8 @@ void startInstall(Installer& app) {
     }
     app.target = std::filesystem::path(folder);
     app.removeUserData = uninstallMode && SendMessageW(app.removeData, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    app.addYeetToPath = SendMessageW(app.addToPath, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    app.createDesktopShortcut = SendMessageW(app.desktopShortcut, BM_GETCHECK, 0, 0) == BST_CHECKED;
     {
         std::lock_guard lock(app.resultMutex);
         app.workerError.clear();
@@ -519,12 +658,14 @@ void beginInstall(Installer& app) {
     const auto target = app.target;
     const bool removeUserData = app.removeUserData;
     const bool installPhpMyAdmin = app.installPhpMyAdmin;
+    const bool addYeetToPath = app.addYeetToPath;
+    const bool createDesktopShortcut = app.createDesktopShortcut;
     try {
-        app.worker = std::thread([&app, target, removeUserData, installPhpMyAdmin] {
+        app.worker = std::thread([&app, target, removeUserData, installPhpMyAdmin, addYeetToPath, createDesktopShortcut] {
             std::wstring message;
             try {
                 if constexpr (uninstallMode) removePackage(target, removeUserData);
-                else installPackage(app.source, target, installPhpMyAdmin);
+                else installPackage(app.source, target, installPhpMyAdmin, addYeetToPath, createDesktopShortcut);
             } catch (const std::wstring& exception) {
                 message = exception;
             } catch (...) {
@@ -583,8 +724,14 @@ LRESULT CALLBACK windowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
             L"Choose an empty folder, or an existing Yeet folder. Existing settings and project data are kept.",
             SS_OWNERDRAW, idHint, 32, 165, 540, 42);
         app->phpMyAdmin = control(window, L"BUTTON", L"Install phpMyAdmin (optional)",
-            BS_AUTOCHECKBOX | WS_TABSTOP, idPhpMyAdmin, 32, 212, 540, 30);
+            BS_AUTOCHECKBOX | WS_TABSTOP, idPhpMyAdmin, 32, 250, 540, 30);
         SendMessageW(app->phpMyAdmin, BM_SETCHECK, BST_UNCHECKED, 0);
+        app->addToPath = control(window, L"BUTTON", L"Add Yeet to PATH (recommended)",
+            BS_AUTOCHECKBOX | WS_TABSTOP, idAddToPath, 32, 216, 540, 30);
+        SendMessageW(app->addToPath, BM_SETCHECK, BST_CHECKED, 0);
+        app->desktopShortcut = control(window, L"BUTTON", L"Create a Desktop shortcut",
+            BS_AUTOCHECKBOX | WS_TABSTOP, idDesktopShortcut, 32, 284, 540, 30);
+        SendMessageW(app->desktopShortcut, BM_SETCHECK, BST_CHECKED, 0);
         app->removeData = control(window, L"BUTTON",
             L"Also delete projects, databases, runtimes, settings and logs", BS_AUTOCHECKBOX | WS_TABSTOP,
             idRemoveData, 32, 286, 540, 30);
@@ -741,6 +888,8 @@ LRESULT CALLBACK windowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
         case idBrowse: browseForFolder(*app); return 0;
         case idInstall: startInstall(*app); return 0;
         case idPhpMyAdmin: return 0;
+        case idAddToPath: return 0;
+        case idDesktopShortcut: return 0;
         case idCancel: DestroyWindow(window); return 0;
         case idFinish: {
             if constexpr (!uninstallMode) {

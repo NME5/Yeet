@@ -1,10 +1,6 @@
 <p align="center">
-  <img src="resources/yeet-mark.png" alt="Yeet slingshot logo" width="88">
+  <img src="resources/yeet-banner.png" alt="Yeet, a local web stack for Windows" width="100%">
 </p>
-
-<h1 align="center">Yeet</h1>
-
-<p align="center"><strong>Your local web stack, in one place.</strong></p>
 
 <p align="center">
   A lightweight native Windows app and CLI for running Nginx, PHP, MySQL,
@@ -20,17 +16,17 @@
 
 ## Quick start
 
-1. Run `yeet-setup.exe` and choose an install folder. The default is `C:\Yeet`.
+1. Run `yeet-setup.exe`, choose an install folder, and leave Add Yeet to PATH and Create a Desktop shortcut checked. The default is `C:\Yeet`.
 2. Add your Windows runtime distributions under `bin`. Yeet does not download server runtimes.
-3. Launch Yeet with no arguments to open the dashboard and tray app.
+3. Open a new CMD or PowerShell window. Run `yeet` with no arguments to open the dashboard and tray app.
 
-From PowerShell in the Yeet folder, you can also use the CLI:
+From any folder in a new CMD or PowerShell window, use the CLI:
 
 ```powershell
-.\yeet.exe status
-.\yeet.exe start nginx
-.\yeet.exe start php
-.\yeet.exe start mysql
+yeet status
+yeet start nginx
+yeet start php
+yeet start mysql
 ```
 
 See the [setup guide](docs/GETTING_STARTED.md) for runtime layout, Nginx, phpMyAdmin, and database initialization.
