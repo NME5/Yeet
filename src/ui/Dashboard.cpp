@@ -519,7 +519,16 @@ void Dashboard::paint() {
         g.label(box(left, bar + 228, edge - left, 30), L"Edit yeet.ini and reopen Yeet to apply changes.", p.muted);
         button(box(left, bar + 269, 136, 32), {Action::Folder, 3}, L"Open yeet.ini", true, !busy_);
         button(box(left + 147, bar + 269, 108, 32), {Action::Folder, 2}, L"Open logs");
-        g.label(box(left, bar + 315, edge - left, 30), L"Yeet " YEET_VERSION, p.muted, captionFont);
+        const wstring boldCredit = L"Yeet v" YEET_VERSION;
+        const wstring credit = boldCredit + L" by Timothy Juwono";
+        ComPtr<IDWriteTextLayout> creditLayout;
+        if (SUCCEEDED(g.write->CreateTextLayout(credit.c_str(), UINT32(credit.size()),
+                g.fonts[regular].Get(), float(edge - left), 30.0f, creditLayout.GetAddressOf()))) {
+            const DWRITE_TEXT_RANGE boldRange{0, UINT32(boldCredit.size())};
+            if (SUCCEEDED(creditLayout->SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, boldRange)))
+                g.canvas->DrawTextLayout(D2D1::Point2F(float(left), float(bar + 315)), creditLayout.Get(),
+                                         g.ink(p.muted), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        }
     } else {
         if (overview) {
             g.label(box(left, bar + 10, edge - left, 36), L"Local environment", p.ink, title);

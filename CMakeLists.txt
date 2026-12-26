@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(Yeet VERSION 0.6.0 LANGUAGES CXX)
+project(Yeet VERSION 1.0.0 LANGUAGES CXX)
 enable_language(RC)
 option(YEET_PACKAGE_RUNTIMES "Include local bin runtime folders in the installed package" OFF)
 
@@ -61,7 +61,7 @@ set_target_properties(yeet_setup PROPERTIES
     MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
 )
 target_compile_features(yeet_setup PRIVATE cxx_std_20)
-target_compile_definitions(yeet_setup PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 WINVER=0x0A00 YEET_VERSION=L"0.6.0")
+target_compile_definitions(yeet_setup PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 WINVER=0x0A00 YEET_VERSION=L"${PROJECT_VERSION}")
 target_compile_options(yeet_setup PRIVATE /W4 /permissive- /utf-8 /EHsc)
 target_link_libraries(yeet_setup PRIVATE user32 shell32 advapi32 comctl32 ole32 d2d1 dwrite)
 add_executable(yeet_uninstall WIN32
@@ -75,7 +75,7 @@ set_target_properties(yeet_uninstall PROPERTIES
     MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
 )
 target_compile_features(yeet_uninstall PRIVATE cxx_std_20)
-target_compile_definitions(yeet_uninstall PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 WINVER=0x0A00 YEET_VERSION=L"0.6.0" YEET_UNINSTALLER)
+target_compile_definitions(yeet_uninstall PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 WINVER=0x0A00 YEET_VERSION=L"${PROJECT_VERSION}" YEET_UNINSTALLER)
 target_compile_options(yeet_uninstall PRIVATE /W4 /permissive- /utf-8 /EHsc)
 target_link_libraries(yeet_uninstall PRIVATE user32 shell32 advapi32 comctl32 ole32 d2d1 dwrite)
 set(PHPMYADMIN_ARCHIVE "${CMAKE_CURRENT_SOURCE_DIR}/resources/packages/phpMyAdmin-5.2.3-all-languages.zip")

@@ -1,6 +1,6 @@
 param(
     [Parameter(Mandatory = $true)][string]$Exe,
-    [string]$ExpectedVersion = '0.6.0',
+    [string]$ExpectedVersion = '1.0.0',
     [switch]$CliOnly
 )
 $ErrorActionPreference = 'Stop'
