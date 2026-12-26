@@ -110,10 +110,7 @@ struct Installer {
     HWND cancel = nullptr;
     std::optional<WizardGraphics> graphics;
     HFONT contentFont = nullptr;
-    HFONT bannerFont = nullptr;
-    HFONT bannerCaptionFont = nullptr;
     HBITMAP banner = nullptr;
-    HICON brandIcon = nullptr;
     std::filesystem::path source;
     std::filesystem::path target;
     Page page = Page::Welcome;
@@ -701,15 +698,7 @@ LRESULT CALLBACK windowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
         } catch (const std::exception&) {
             // Native drawing remains available if DirectWrite cannot initialize.
         }
-        app->bannerFont = CreateFontW(-MulDiv(28, dpi, 96), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
-            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-            DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-        app->bannerCaptionFont = CreateFontW(-MulDiv(10, dpi, 96), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
-            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-            DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
         app->banner = LoadBitmapW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDB_SETUP_BANNER));
-        app->brandIcon = static_cast<HICON>(LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_YEET),
-            IMAGE_ICON, MulDiv(76, dpi, 96), MulDiv(76, dpi, 96), LR_DEFAULTCOLOR));
         app->heading = control(window, L"STATIC", L"Welcome to Yeet Setup", SS_OWNERDRAW, 0, 278, 46, 500, 46);
         const wchar_t* welcomeText = uninstallMode
             ? L"This removes Yeet from this computer. Close Yeet and stop its services before continuing.\r\n\r\n"
@@ -808,23 +797,6 @@ LRESULT CALLBACK windowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
                 SelectObject(memory, previous);
                 DeleteDC(memory);
             }
-        }
-        if (app->brandIcon) {
-            const int iconSize = std::min(px(76), bannerWidth - px(48));
-            if (iconSize > 0)
-                DrawIconEx(dc, (bannerWidth - iconSize) / 2, px(38), app->brandIcon, iconSize, iconSize, 0, nullptr, DI_NORMAL);
-        }
-        if (bannerWidth > 40 && bannerHeight > 80) {
-            SetBkMode(dc, TRANSPARENT);
-            SetTextColor(dc, RGB(255, 255, 255));
-            HGDIOBJ oldFont = nullptr;
-            if (app->bannerFont) oldFont = SelectObject(dc, app->bannerFont);
-            RECT brand{px(22), bannerHeight - px(78), bannerWidth - px(18), bannerHeight - px(42)};
-            DrawTextW(dc, L"Yeet", -1, &brand, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-            if (app->bannerCaptionFont) SelectObject(dc, app->bannerCaptionFont);
-            RECT caption{px(24), bannerHeight - px(42), bannerWidth - px(18), bannerHeight - px(18)};
-            DrawTextW(dc, L"LOCAL DEVELOPMENT", -1, &caption, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-            if (oldFont) SelectObject(dc, oldFont);
         }
         EndPaint(window, &paint);
         return 0;
@@ -930,10 +902,7 @@ LRESULT CALLBACK windowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
         return 0;
     case WM_NCDESTROY:
         if (app->contentFont) DeleteObject(app->contentFont);
-        if (app->bannerFont) DeleteObject(app->bannerFont);
-        if (app->bannerCaptionFont) DeleteObject(app->bannerCaptionFont);
         if (app->banner) DeleteObject(app->banner);
-        if (app->brandIcon) DestroyIcon(app->brandIcon);
         SetWindowLongPtrW(window, GWLP_USERDATA, 0);
         break;
     }
