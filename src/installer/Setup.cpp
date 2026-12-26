@@ -746,7 +746,13 @@ LRESULT CALLBACK windowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
         else
             EnableWindow(app->phpMyAdmin, FALSE);
         updateControlFont(*app, dpi);
-        SetWindowTextW(app->location, L"C:\\Yeet");
+        wchar_t windowsDirectory[MAX_PATH]{};
+        const UINT windowsLength = GetWindowsDirectoryW(windowsDirectory, MAX_PATH);
+        auto systemDrive = windowsLength > 0 && windowsLength < MAX_PATH
+            ? std::filesystem::path(windowsDirectory).root_path() : std::filesystem::path{};
+        if (systemDrive.empty()) systemDrive = L"C:\\";
+        const auto defaultLocation = systemDrive / L"Yeet";
+        SetWindowTextW(app->location, defaultLocation.c_str());
         layoutControls(*app);
         setPage(*app, Page::Welcome);
         return 0;

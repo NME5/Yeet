@@ -4,7 +4,7 @@ Yeet is a native Windows dashboard, tray app, and CLI for local web development 
 
 ## Install and launch
 
-Download and run the Windows x64 setup from [Releases](https://github.com/NME5/Yeet/releases). It opens the Yeet install wizard, where you can choose the install folder and optionally select phpMyAdmin. The default install path is `C:\Yeet`.
+Download [Yeet Setup for Windows x64](https://github.com/NME5/Yeet/releases/download/v1.0.0/Yeet-Setup-v1.0.0-x64-offline.exe) and run it. It contains Nginx, PHP, MySQL, and optional phpMyAdmin, and opens the Yeet wizard after unpacking locally. Click Next and choose the install folder or use the default on the Windows drive (for example, `C:\Yeet`).
 
 The installer adds the Yeet folder to your user PATH and creates a Desktop shortcut by default. Both options can be unchecked on the component page. Open a new CMD or PowerShell window for the PATH change to take effect. The uninstaller removes the Yeet PATH entry and Desktop shortcut.
 

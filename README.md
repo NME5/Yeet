@@ -8,7 +8,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/NME5/Yeet/releases">Download</a> ·
+  <a href="https://github.com/NME5/Yeet/releases/download/v1.0.0/Yeet-Setup-v1.0.0-x64-offline.exe">Download</a> ·
   <a href="#quick-start">Quick start</a> ·
   <a href="docs/GETTING_STARTED.md">Setup guide</a> ·
   <a href="https://github.com/NME5/Yeet/issues">Issues</a>
@@ -16,8 +16,8 @@
 
 ## Quick start
 
-1. Download and run the Windows x64 setup from [Releases](https://github.com/NME5/Yeet/releases). It opens the Yeet install wizard; the default folder is `C:\Yeet`, with PATH and Desktop shortcut enabled by default.
-2. Add your Windows runtime distributions under `bin`. Yeet does not download server runtimes.
+1. Download and run [Yeet Setup for Windows x64](https://github.com/NME5/Yeet/releases/download/v1.0.0/Yeet-Setup-v1.0.0-x64-offline.exe). On the second page, choose an install folder. The default is Yeet on the Windows drive (for example, `C:\Yeet`).
+2. The setup already includes Nginx, PHP, and MySQL. You can select phpMyAdmin in the wizard.
 3. Open a new CMD or PowerShell window. Run `yeet` with no arguments to open the dashboard and tray app.
 
 From any folder in a new CMD or PowerShell window, use the CLI:

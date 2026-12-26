@@ -1,7 +1,8 @@
 [CmdletBinding()]
 param(
     [string]$PackagePath,
-    [string]$InnoCompiler
+    [string]$InnoCompiler,
+    [string]$SetupExe
 )
 
 $ErrorActionPreference = 'Stop'
@@ -96,13 +97,25 @@ try {
         }
     }
 
+    # Use a freshly built wizard when repackaging an existing release ZIP.
+    $setupOverride = ''
+    if ($SetupExe) {
+        $setupOverride = (Resolve-Path -LiteralPath $SetupExe).Path
+        if (-not (Test-Path -LiteralPath $setupOverride -PathType Leaf)) {
+            throw 'SetupExe must name the built Yeet wizard executable.'
+        }
+    }
+
     $installerScript = Join-Path $PSScriptRoot 'YeetBootstrapper.iss'
     $compilerArguments = @(
         "/DYeetVersion=$version",
         "/DPayloadDir=$payloadDir",
         $installerScript
     )
-    & $InnoCompiler @compilerArguments
+    if ($setupOverride) {
+        $compilerArguments = @("/DSetupExe=$setupOverride") + $compilerArguments
+    }
+    & $InnoCompiler /Q @compilerArguments
     if ($LASTEXITCODE -ne 0) {
         throw "Inno Setup compilation failed with exit code $LASTEXITCODE."
     }
