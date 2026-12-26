@@ -4,8 +4,13 @@
 #include <shellapi.h>
 #include "../../resources/resource.h"
 
+#include "../ui/Graphics.h"
+#include <optional>
 #include <algorithm>
+#include <cctype>
+#include <iterator>
 #include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -23,6 +28,7 @@ constexpr int idProgress = 106;
 constexpr int idStatus = 107;
 constexpr int idLaunch = 108;
 constexpr int idRemoveData = 109;
+constexpr int idPhpMyAdmin = 110;
 constexpr int idBack = 201;
 constexpr int idNext = 202;
 constexpr int idInstall = 203;
@@ -36,6 +42,48 @@ constexpr bool uninstallMode = true;
 constexpr bool uninstallMode = false;
 #endif
 
+struct WizardGraphics : yeet::ui::GraphicsBase<ID2D1DCRenderTarget> {
+    WizardGraphics() {
+        auto& body = fonts[yeet::ui::regular];
+        body->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+        body->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+    }
+
+    bool draw(const DRAWITEMSTRUCT& item, float dpi, std::wstring_view text, bool heading) {
+        using namespace yeet::ui;
+        if (!canvas) {
+            const auto props = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE));
+            if (FAILED(factory->CreateDCRenderTarget(&props, canvas.GetAddressOf()))) return false;
+            if (FAILED(canvas->CreateSolidColorBrush(D2D1::ColorF(p.ink), brush.GetAddressOf()))) {
+                canvas.Reset();
+                return false;
+            }
+        }
+        canvas->SetDpi(dpi, dpi);
+        if (FAILED(canvas->BindDC(item.hDC, &item.rcItem))) return false;
+        const auto size = canvas->GetSize();
+        const auto bounds = D2D1::RectF(0, 0, size.width, size.height);
+        canvas->BeginDraw();
+        canvas->Clear(D2D1::ColorF(p.paper));
+        if (item.CtlType == ODT_BUTTON) {
+            const bool primary = item.CtlID == idNext || item.CtlID == idInstall || item.CtlID == idFinish;
+            const bool enabled = !(item.itemState & ODS_DISABLED);
+            const bool hot = (item.itemState & (ODS_SELECTED | ODS_HOTLIGHT)) != 0 ||
+                             (SendMessageW(item.hwndItem, BM_GETSTATE, 0, 0) & BST_HOT) != 0;
+            buttonBackground(bounds, primary, enabled, hot);
+            buttonLabel(bounds, text, primary, enabled);
+        } else {
+            const bool hint = item.CtlID == idHint;
+            label(bounds, text, hint ? p.muted : p.ink, heading ? title : regular);
+        }
+        if (SUCCEEDED(canvas->EndDraw())) return true;
+        brush.Reset();
+        canvas.Reset();
+        return false;
+    }
+};
+
 struct Installer {
     HWND window = nullptr;
     HWND heading = nullptr;
@@ -48,14 +96,14 @@ struct Installer {
     HWND status = nullptr;
     HWND launch = nullptr;
     HWND removeData = nullptr;
+    HWND phpMyAdmin = nullptr;
     HWND back = nullptr;
     HWND next = nullptr;
     HWND install = nullptr;
     HWND finish = nullptr;
     HWND cancel = nullptr;
-    HFONT headingFont = nullptr;
+    std::optional<WizardGraphics> graphics;
     HFONT contentFont = nullptr;
-    HFONT buttonFont = nullptr;
     HFONT bannerFont = nullptr;
     HFONT bannerCaptionFont = nullptr;
     HBITMAP banner = nullptr;
@@ -67,6 +115,8 @@ struct Installer {
     std::mutex resultMutex;
     std::wstring workerError;
     bool removeUserData = false;
+    bool installPhpMyAdmin = false;
+    bool phpMyAdminAvailable = false;
 };
 
 std::wstring errorText(DWORD code) {
@@ -153,6 +203,78 @@ void copyDirectory(const std::filesystem::path& source, const std::filesystem::p
     if (error) fail(L"Could not copy Yeet's runtime files.");
 }
 
+void configurePhpMyAdminPhp(const std::filesystem::path& root) {
+    const auto phpRoot = root / L"bin" / L"php";
+    std::error_code error;
+    if (!std::filesystem::is_directory(phpRoot, error)) fail(L"A PHP runtime is required for phpMyAdmin.");
+    bool runtimeFound = false;
+    for (const auto& entry : std::filesystem::directory_iterator(phpRoot, error)) {
+        if (error) break;
+        if (!entry.is_directory(error) || !std::filesystem::is_regular_file(entry.path() / L"php-cgi.exe", error)) continue;
+        runtimeFound = true;
+        const auto ini = entry.path() / L"php.ini";
+        if (!std::filesystem::exists(ini, error)) {
+            const auto production = entry.path() / L"php.ini-production";
+            if (std::filesystem::is_regular_file(production, error)) copyFile(production, ini, false);
+            else {
+                std::ofstream initial(ini, std::ios::binary);
+                if (!initial) fail(L"Could not create the PHP configuration required by phpMyAdmin.");
+            }
+        }
+        std::ifstream current(ini, std::ios::binary);
+        std::string contents((std::istreambuf_iterator<char>(current)), std::istreambuf_iterator<char>());
+        if (!current.good() && !current.eof()) fail(L"Could not read PHP configuration for phpMyAdmin.");
+        std::ofstream output(ini, std::ios::binary | std::ios::app);
+        if (!output) fail(L"Could not update the PHP configuration required by phpMyAdmin.");
+        if (contents.find("extension_dir = \"ext\"") == std::string::npos)
+            output << "\n; Yeet phpMyAdmin extensions\nextension_dir = \"ext\"\n";
+        for (const char* extension : {"mysqli", "openssl", "mbstring", "zip"}) {
+            const std::string module = std::string("php_") + extension + ".dll";
+            if (!std::filesystem::is_regular_file(entry.path() / L"ext" / std::filesystem::path(module), error)) continue;
+            const std::string active = std::string("extension=") + extension;
+            bool enabled = false;
+            size_t start = 0;
+            while (start < contents.size()) {
+                const size_t end = contents.find_first_of("\r\n", start);
+                std::string line = contents.substr(start, end == std::string::npos ? end : end - start);
+                const auto first = line.find_first_not_of(" \t");
+                if (first != std::string::npos && line[first] != ';') {
+                    line.erase(0, first);
+                    std::transform(line.begin(), line.end(), line.begin(), [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+                    if (line == active || line == active + ".dll") enabled = true;
+                }
+                if (end == std::string::npos) break;
+                start = end + 1;
+            }
+            if (!enabled) output << active << "\n";
+        }
+        if (!output) fail(L"Could not update PHP extensions for phpMyAdmin.");
+    }
+    if (!runtimeFound) fail(L"A PHP runtime is required for phpMyAdmin.");
+}
+
+void configurePhpMyAdmin(const std::filesystem::path& root) {
+    const auto path = root / L"www" / L"phpmyadmin" / L"config.inc.php";
+    if (std::filesystem::exists(path)) return;
+    GUID id{};
+    if (CoCreateGuid(&id) != S_OK) fail(L"Could not create a phpMyAdmin configuration key.");
+    wchar_t guid[39]{};
+    if (StringFromGUID2(id, guid, static_cast<int>(std::size(guid))) == 0)
+        fail(L"Could not create a phpMyAdmin configuration key.");
+    std::wstring secret;
+    for (const wchar_t ch : std::wstring_view(guid))
+        if (ch != L'{' && ch != L'}' && ch != L'-' && ch != L'\0') secret.push_back(ch);
+    const UINT port = GetPrivateProfileIntW(L"ports", L"mysql", 3306, (root / L"yeet.ini").c_str());
+    std::ofstream config(path, std::ios::binary | std::ios::trunc);
+    if (!config) fail(L"Could not configure phpMyAdmin.");
+    config << "<?php\n$cfg['blowfish_secret'] = '";
+    for (const wchar_t ch : secret) config.put(static_cast<char>(ch));
+    config << "';\n$i = 0;\n$i++;\n$cfg['Servers'][$i]['auth_type'] = 'cookie';\n"
+           << "$cfg['Servers'][$i]['host'] = '127.0.0.1';\n$cfg['Servers'][$i]['port'] = " << port << ";\n"
+           << "$cfg['Servers'][$i]['AllowNoPassword'] = false;\n";
+    if (!config) fail(L"Could not write phpMyAdmin configuration.");
+}
+
 bool isWithin(const std::filesystem::path& child, const std::filesystem::path& parent) {
     auto childText = child.native();
     auto parentText = parent.native();
@@ -162,7 +284,7 @@ bool isWithin(const std::filesystem::path& child, const std::filesystem::path& p
         parentText.data(), static_cast<int>(parentText.size()), TRUE) == CSTR_EQUAL;
 }
 
-void installPackage(const std::filesystem::path& source, const std::filesystem::path& requestedTarget) {
+void installPackage(const std::filesystem::path& source, const std::filesystem::path& requestedTarget, bool installPhpMyAdmin) {
     std::error_code error;
     auto destination = std::filesystem::absolute(requestedTarget, error).lexically_normal();
     if (error || destination.empty() || !destination.has_parent_path())
@@ -194,6 +316,14 @@ void installPackage(const std::filesystem::path& source, const std::filesystem::
     copyFile(package / L"yeet-uninstall.exe", destination / L"yeet-uninstall.exe", true);
     copyFile(package / L"yeet.ini", destination / L"yeet.ini", false);
     copyDirectory(package / L"bin", destination / L"bin", false);
+    if (installPhpMyAdmin) {
+        const auto phpMyAdmin = package / L"bin" / L"phpmyadmin" / L"5.2.3";
+        if (!std::filesystem::is_directory(phpMyAdmin))
+            fail(L"phpMyAdmin is missing from this installer package.");
+        copyDirectory(phpMyAdmin, destination / L"www" / L"phpmyadmin", false);
+        configurePhpMyAdminPhp(destination);
+        configurePhpMyAdmin(destination);
+    }
     copyDirectory(package / L"config" / L"templates", destination / L"config" / L"templates", true);
     copyFile(package / L"resources" / L"nginx.conf.example", destination / L"resources" / L"nginx.conf.example", true);
     copyFile(package / L"resources" / L"php.ini.example", destination / L"resources" / L"php.ini.example", true);
@@ -245,10 +375,23 @@ LRESULT CALLBACK wizardButtonProc(HWND button, UINT message, WPARAM wParam, LPAR
     static_cast<void>(subclassId);
     static_cast<void>(referenceData);
     if (message == WM_KEYDOWN && wParam == VK_RETURN) {
-        SendMessageW(button, BM_CLICK, 0, 0);
+        if (!(lParam & (1L << 30))) SendMessageW(button, BM_CLICK, 0, 0);
         return 0;
     }
     return DefSubclassProc(button, message, wParam, lParam);
+}
+
+void updateControlFont(Installer& app, int dpi) {
+    using namespace yeet::ui;
+    const int height = MulDiv(static_cast<int>(fontSizes[regular] * 10), dpi, 960);
+    HFONT font = CreateFontW(-height, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+        DEFAULT_PITCH | FF_DONTCARE, fontFamily);
+    if (!font) return;
+    for (HWND child : {app.location, app.removeData, app.phpMyAdmin, app.launch})
+        SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+    if (app.contentFont) DeleteObject(app.contentFont);
+    app.contentFont = font;
 }
 
 void layoutControls(Installer& app) {
@@ -257,26 +400,25 @@ void layoutControls(Installer& app) {
     GetClientRect(app.window, &client);
     const int dpi = static_cast<int>(GetDpiForWindow(app.window));
     const auto px = [dpi](int value) { return MulDiv(value, dpi, 96); };
-    const int left = px(278);
-    const int right = static_cast<int>(client.right) - px(36);
+    const int left = px(230);
+    const int right = static_cast<int>(client.right) - px(30);
     const int width = right - left;
-    const int editWidth = width - px(128);
-    const int buttonY = static_cast<int>(client.bottom) - px(48);
-    MoveWindow(app.heading, left, px(46), width, px(46), TRUE);
-    MoveWindow(app.welcome, left, px(144), width, px(uninstallMode ? 128 : 176), TRUE);
-    MoveWindow(app.locationLabel, left, px(142), width, px(24), TRUE);
-    MoveWindow(app.location, left, px(177), editWidth, px(32), TRUE);
-    MoveWindow(app.browse, left + editWidth + px(12), px(176), px(116), px(34), TRUE);
-    MoveWindow(app.hint, left, px(222), width, px(54), TRUE);
-    MoveWindow(app.removeData, left, px(286), width, px(30), TRUE);
-    MoveWindow(app.progress, left, px(177), width, px(22), TRUE);
-    MoveWindow(app.status, left, px(213), width, px(70), TRUE);
-    MoveWindow(app.launch, left, px(177), width, px(30), TRUE);
-    MoveWindow(app.back, static_cast<int>(client.right) - px(324), buttonY, px(82), px(30), TRUE);
-    MoveWindow(app.next, static_cast<int>(client.right) - px(232), buttonY, px(92), px(30), TRUE);
-    MoveWindow(app.install, static_cast<int>(client.right) - px(232), buttonY, px(92), px(30), TRUE);
-    MoveWindow(app.finish, static_cast<int>(client.right) - px(232), buttonY, px(92), px(30), TRUE);
-    MoveWindow(app.cancel, static_cast<int>(client.right) - px(124), buttonY, px(92), px(30), TRUE);
+    const int buttonY = static_cast<int>(client.bottom) - px(54);
+    MoveWindow(app.heading, left, px(32), width, px(34), TRUE);
+    MoveWindow(app.welcome, left, px(86), width, px(156), TRUE);
+    MoveWindow(app.locationLabel, left, px(86), width, px(22), TRUE);
+    MoveWindow(app.location, left, px(112), width - px(106), px(30), TRUE);
+    MoveWindow(app.browse, right - px(96), px(112), px(96), px(30), TRUE);
+    MoveWindow(app.hint, left, px(156), width, px(60), TRUE);
+    MoveWindow(app.removeData, left, px(252), width, px(32), TRUE);
+    MoveWindow(app.progress, left, px(106), width, px(12), TRUE);
+    MoveWindow(app.status, left, px(136), width, px(96), TRUE);
+    MoveWindow(app.launch, left, px(244), width, px(30), TRUE);
+    MoveWindow(app.back, right - px(282), buttonY, px(84), px(32), TRUE);
+    MoveWindow(app.cancel, right - px(84), buttonY, px(84), px(32), TRUE);
+    for (HWND button : {app.next, app.install})
+        MoveWindow(button, right - px(190), buttonY, px(90), px(32), TRUE);
+    MoveWindow(app.finish, right - px(90), buttonY, px(90), px(32), TRUE);
 }
 
 void setPage(Installer& app, Page page) {
@@ -291,6 +433,7 @@ void setPage(Installer& app, Page page) {
     ShowWindow(app.browse, !uninstallMode && location ? SW_SHOW : SW_HIDE);
     ShowWindow(app.hint, !uninstallMode && location ? SW_SHOW : SW_HIDE);
     ShowWindow(app.removeData, uninstallMode && welcome ? SW_SHOW : SW_HIDE);
+    ShowWindow(app.phpMyAdmin, !uninstallMode && location && app.phpMyAdminAvailable ? SW_SHOW : SW_HIDE);
     ShowWindow(app.progress, installing ? SW_SHOW : SW_HIDE);
     ShowWindow(app.status, installing || finished ? SW_SHOW : SW_HIDE);
     ShowWindow(app.launch, !uninstallMode && finished ? SW_SHOW : SW_HIDE);
@@ -302,9 +445,9 @@ void setPage(Installer& app, Page page) {
     if (welcome) {
         SetWindowTextW(app.heading, uninstallMode ? L"Uninstall Yeet" : L"Welcome to Yeet Setup");
         if constexpr (uninstallMode) SetWindowTextW(app.install, L"Uninstall");
-        SetFocus(uninstallMode ? app.install : app.next);
+        SetFocus(uninstallMode ? app.cancel : app.next);
     } else if (location) {
-        SetWindowTextW(app.heading, L"Choose where to install Yeet");
+        SetWindowTextW(app.heading, L"Choose an installation folder");
         SetFocus(app.location);
     } else if (installing) {
         SetWindowTextW(app.heading, uninstallMode ? L"Removing Yeet" : L"Installing Yeet");
@@ -321,12 +464,14 @@ void setPage(Installer& app, Page page) {
                 : L"Yeet was removed. Your local projects, runtimes and database files were kept.");
         } else {
             SetWindowTextW(app.status, (L"Installed to: " + app.target.wstring()).c_str());
-            SetFocus(app.finish);
         }
+        SetFocus(app.finish);
     }
+    InvalidateRect(app.heading, nullptr, FALSE);
+    InvalidateRect(app.status, nullptr, FALSE);
 }
 
-std::wstring selectedFolder(HWND edit) {
+std::wstring controlText(HWND edit) {
     const int length = GetWindowTextLengthW(edit);
     std::wstring value(static_cast<size_t>(length) + 1, L'\0');
     GetWindowTextW(edit, value.data(), length + 1);
@@ -348,7 +493,7 @@ void browseForFolder(Installer& app) {
 
 void startInstall(Installer& app) {
     if (app.worker.joinable()) return;
-    const std::wstring folder = uninstallMode ? app.source.wstring() : selectedFolder(GetDlgItem(app.window, idLocation));
+    const std::wstring folder = uninstallMode ? app.source.wstring() : controlText(GetDlgItem(app.window, idLocation));
     if (folder.empty()) {
         MessageBoxW(app.window, L"Choose an installation folder to continue.", L"Yeet Setup", MB_OK | MB_ICONINFORMATION);
         return;
@@ -373,12 +518,13 @@ void beginInstall(Installer& app) {
     if (app.page != Page::Installing || app.worker.joinable()) return;
     const auto target = app.target;
     const bool removeUserData = app.removeUserData;
+    const bool installPhpMyAdmin = app.installPhpMyAdmin;
     try {
-        app.worker = std::thread([&app, target, removeUserData] {
+        app.worker = std::thread([&app, target, removeUserData, installPhpMyAdmin] {
             std::wstring message;
             try {
                 if constexpr (uninstallMode) removePackage(target, removeUserData);
-                else installPackage(app.source, target);
+                else installPackage(app.source, target, installPhpMyAdmin);
             } catch (const std::wstring& exception) {
                 message = exception;
             } catch (...) {
@@ -409,15 +555,11 @@ LRESULT CALLBACK windowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
     switch (message) {
     case WM_CREATE: {
         const int dpi = static_cast<int>(GetDpiForWindow(window));
-        app->headingFont = CreateFontW(-MulDiv(25, dpi, 96), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
-            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-            DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-        app->contentFont = CreateFontW(-MulDiv(14, dpi, 96), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-            DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-        app->buttonFont = CreateFontW(-MulDiv(12, dpi, 96), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
-            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-            DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+        try {
+            app->graphics.emplace();
+        } catch (const std::exception&) {
+            // Native drawing remains available if DirectWrite cannot initialize.
+        }
         app->bannerFont = CreateFontW(-MulDiv(28, dpi, 96), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
             DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
@@ -426,57 +568,58 @@ LRESULT CALLBACK windowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
             DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
         app->banner = LoadBitmapW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDB_SETUP_BANNER));
         app->brandIcon = static_cast<HICON>(LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_YEET),
-            IMAGE_ICON, MulDiv(88, dpi, 96), MulDiv(88, dpi, 96), LR_DEFAULTCOLOR));
-        app->heading = control(window, L"STATIC", L"Welcome to Yeet Setup", SS_LEFT, 0, 278, 46, 500, 46);
-        if (app->headingFont) SendMessageW(app->heading, WM_SETFONT, reinterpret_cast<WPARAM>(app->headingFont), TRUE);
+            IMAGE_ICON, MulDiv(76, dpi, 96), MulDiv(76, dpi, 96), LR_DEFAULTCOLOR));
+        app->heading = control(window, L"STATIC", L"Welcome to Yeet Setup", SS_OWNERDRAW, 0, 278, 46, 500, 46);
         const wchar_t* welcomeText = uninstallMode
             ? L"This removes Yeet from this computer. Close Yeet and stop its services before continuing.\r\n\r\n"
               L"Your project, database, runtime and settings files are kept unless you choose to remove them below."
             : L"Yeet keeps your web server, PHP, database, projects and settings in one local workspace.\r\n\r\n"
               L"Choose where to install it. You can add runtimes and services after setup.";
-        app->welcome = control(window, L"STATIC", welcomeText, SS_LEFT, 0, 278, 144, 500, 176);
-        app->locationLabel = control(window, L"STATIC", L"Installation folder", SS_LEFT, idLocationLabel, 32, 96, 540, 23);
+        app->welcome = control(window, L"STATIC", welcomeText, SS_OWNERDRAW, 0, 278, 144, 500, 176);
+        app->locationLabel = control(window, L"STATIC", L"Installation folder", SS_OWNERDRAW, idLocationLabel, 32, 96, 540, 23);
         app->location = control(window, L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP, idLocation, 32, 124, 425, 29);
-        app->browse = control(window, L"BUTTON", L"Browse…", BS_OWNERDRAW | BS_NOTIFY | WS_TABSTOP, idBrowse, 466, 123, 106, 31);
+        app->browse = control(window, L"BUTTON", L"Browse…", BS_OWNERDRAW | WS_TABSTOP, idBrowse, 466, 123, 106, 31);
         app->hint = control(window, L"STATIC",
             L"Choose an empty folder, or an existing Yeet folder. Existing settings and project data are kept.",
-            SS_LEFT, idHint, 32, 165, 540, 42);
+            SS_OWNERDRAW, idHint, 32, 165, 540, 42);
+        app->phpMyAdmin = control(window, L"BUTTON", L"Install phpMyAdmin (optional)",
+            BS_AUTOCHECKBOX | WS_TABSTOP, idPhpMyAdmin, 32, 212, 540, 30);
+        SendMessageW(app->phpMyAdmin, BM_SETCHECK, BST_UNCHECKED, 0);
         app->removeData = control(window, L"BUTTON",
             L"Also delete projects, databases, runtimes, settings and logs", BS_AUTOCHECKBOX | WS_TABSTOP,
             idRemoveData, 32, 286, 540, 30);
         SendMessageW(app->removeData, BM_SETCHECK, BST_UNCHECKED, 0);
         app->progress = control(window, PROGRESS_CLASSW, L"", PBS_MARQUEE, idProgress, 32, 122, 540, 20);
-        app->status = control(window, L"STATIC", L"", SS_LEFT, idStatus, 32, 157, 540, 45);
+        app->status = control(window, L"STATIC", L"", SS_OWNERDRAW, idStatus, 32, 157, 540, 45);
         app->launch = control(window, L"BUTTON", L"Launch Yeet when setup closes", BS_AUTOCHECKBOX | WS_TABSTOP,
             idLaunch, 32, 122, 540, 28);
         SendMessageW(app->launch, BM_SETCHECK, BST_CHECKED, 0);
-        app->back = control(window, L"BUTTON", L"< Back", BS_OWNERDRAW | BS_NOTIFY | WS_TABSTOP, idBack, 280, 328, 82, 30);
-        app->next = control(window, L"BUTTON", L"Next >", BS_OWNERDRAW | BS_NOTIFY | WS_TABSTOP, idNext, 370, 328, 92, 30);
+        app->back = control(window, L"BUTTON", L"Back", BS_OWNERDRAW | WS_TABSTOP, idBack, 280, 328, 82, 30);
+        app->next = control(window, L"BUTTON", L"Next", BS_OWNERDRAW | WS_TABSTOP, idNext, 370, 328, 92, 30);
         app->install = control(window, L"BUTTON", uninstallMode ? L"Uninstall" : L"Install",
-            BS_OWNERDRAW | BS_NOTIFY | WS_TABSTOP, idInstall, 370, 328, 92, 30);
-        app->finish = control(window, L"BUTTON", L"Finish", BS_OWNERDRAW | BS_NOTIFY | WS_TABSTOP, idFinish, 370, 328, 92, 30);
-        app->cancel = control(window, L"BUTTON", L"Cancel", BS_OWNERDRAW | BS_NOTIFY | WS_TABSTOP, idCancel, 480, 328, 92, 30);
-        SendMessageW(app->browse, WM_SETFONT, reinterpret_cast<WPARAM>(app->buttonFont), TRUE);
-        SendMessageW(app->back, WM_SETFONT, reinterpret_cast<WPARAM>(app->buttonFont), TRUE);
-        SendMessageW(app->next, WM_SETFONT, reinterpret_cast<WPARAM>(app->buttonFont), TRUE);
-        SendMessageW(app->install, WM_SETFONT, reinterpret_cast<WPARAM>(app->buttonFont), TRUE);
-        SendMessageW(app->finish, WM_SETFONT, reinterpret_cast<WPARAM>(app->buttonFont), TRUE);
-        SendMessageW(app->cancel, WM_SETFONT, reinterpret_cast<WPARAM>(app->buttonFont), TRUE);
-        SetWindowSubclass(app->browse, wizardButtonProc, 1, reinterpret_cast<DWORD_PTR>(app));
-        SetWindowSubclass(app->back, wizardButtonProc, 1, reinterpret_cast<DWORD_PTR>(app));
-        SetWindowSubclass(app->next, wizardButtonProc, 1, reinterpret_cast<DWORD_PTR>(app));
-        SetWindowSubclass(app->install, wizardButtonProc, 1, reinterpret_cast<DWORD_PTR>(app));
-        SetWindowSubclass(app->finish, wizardButtonProc, 1, reinterpret_cast<DWORD_PTR>(app));
-        SetWindowSubclass(app->cancel, wizardButtonProc, 1, reinterpret_cast<DWORD_PTR>(app));
-        SendMessageW(app->welcome, WM_SETFONT, reinterpret_cast<WPARAM>(app->contentFont), TRUE);
-        SendMessageW(app->locationLabel, WM_SETFONT, reinterpret_cast<WPARAM>(app->contentFont), TRUE);
-        SendMessageW(app->location, WM_SETFONT, reinterpret_cast<WPARAM>(app->contentFont), TRUE);
-        SendMessageW(app->hint, WM_SETFONT, reinterpret_cast<WPARAM>(app->contentFont), TRUE);
-        SendMessageW(app->status, WM_SETFONT, reinterpret_cast<WPARAM>(app->contentFont), TRUE);
-        SendMessageW(app->removeData, WM_SETFONT, reinterpret_cast<WPARAM>(app->contentFont), TRUE);
+            BS_OWNERDRAW | WS_TABSTOP, idInstall, 370, 328, 92, 30);
+        app->finish = control(window, L"BUTTON", L"Finish", BS_OWNERDRAW | WS_TABSTOP, idFinish, 370, 328, 92, 30);
+        app->cancel = control(window, L"BUTTON", L"Cancel", BS_OWNERDRAW | WS_TABSTOP, idCancel, 480, 328, 92, 30);
+        for (HWND button : {app->browse, app->back, app->next, app->install, app->finish, app->cancel}) {
+            SetWindowSubclass(button, wizardButtonProc, 1, 0);
+        }
+        app->phpMyAdminAvailable = std::filesystem::is_directory(
+            app->source / L"bin" / L"phpmyadmin" / L"5.2.3");
+        if (app->phpMyAdminAvailable)
+            SetWindowTextW(app->hint, L"phpMyAdmin will be available at /phpmyadmin. You can choose this optional component.");
+        else
+            EnableWindow(app->phpMyAdmin, FALSE);
+        updateControlFont(*app, dpi);
         SetWindowTextW(app->location, L"C:\\Yeet");
         layoutControls(*app);
         setPage(*app, Page::Welcome);
+        return 0;
+    }
+    case WM_DPICHANGED: {
+        const auto& rect = *reinterpret_cast<const RECT*>(lParam);
+        updateControlFont(*app, LOWORD(wParam));
+        SetWindowPos(window, nullptr, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
         return 0;
     }
     case WM_SIZE:
@@ -493,7 +636,7 @@ LRESULT CALLBACK windowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
         FillRect(dc, &client, GetSysColorBrush(COLOR_WINDOW));
         const int dpi = static_cast<int>(GetDpiForWindow(window));
         const auto px = [dpi](int value) { return MulDiv(value, dpi, 96); };
-        const int bannerWidth = std::min(px(240), static_cast<int>(client.right));
+        const int bannerWidth = std::min(px(200), static_cast<int>(client.right));
         const int bannerHeight = static_cast<int>(client.bottom);
         if (app->banner && bannerWidth > 0 && bannerHeight > 0) {
             BITMAP bitmap{};
@@ -520,7 +663,7 @@ LRESULT CALLBACK windowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
             }
         }
         if (app->brandIcon) {
-            const int iconSize = std::min(px(88), bannerWidth - px(48));
+            const int iconSize = std::min(px(76), bannerWidth - px(48));
             if (iconSize > 0)
                 DrawIconEx(dc, (bannerWidth - iconSize) / 2, px(38), app->brandIcon, iconSize, iconSize, 0, nullptr, DI_NORMAL);
         }
@@ -541,58 +684,46 @@ LRESULT CALLBACK windowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
     }
     case WM_DRAWITEM: {
         const auto* item = reinterpret_cast<const DRAWITEMSTRUCT*>(lParam);
-        if (!item || item->CtlType != ODT_BUTTON) break;
-
+        if (!item || (item->CtlType != ODT_BUTTON && item->CtlType != ODT_STATIC)) break;
         const int dpi = static_cast<int>(GetDpiForWindow(window));
         const auto px = [dpi](int value) { return MulDiv(value, dpi, 96); };
-        const bool primary = item->CtlID == idNext || item->CtlID == idInstall || item->CtlID == idFinish;
+        const auto text = controlText(item->hwndItem);
         const bool disabled = (item->itemState & ODS_DISABLED) != 0;
-        const bool pressed = (item->itemState & ODS_SELECTED) != 0;
-        const bool hot = (item->itemState & ODS_HOTLIGHT) != 0;
-        COLORREF fill = primary ? RGB(9, 110, 220) : RGB(237, 240, 244);
-        if (disabled) fill = RGB(237, 240, 244);
-        else if (pressed || hot) fill = primary ? RGB(0, 94, 198) : RGB(225, 229, 236);
-        const COLORREF border = fill;
-        const COLORREF text = disabled ? RGB(100, 105, 116) : (primary ? RGB(255, 255, 255) : RGB(27, 29, 34));
-
-        HBRUSH brush = CreateSolidBrush(fill);
-        HPEN pen = CreatePen(PS_SOLID, std::max(1, px(1)), border);
-        const HGDIOBJ oldBrush = SelectObject(item->hDC, brush);
-        const HGDIOBJ oldPen = SelectObject(item->hDC, pen);
-        const RECT bounds = item->rcItem;
-        const int radius = px(7);
-        RoundRect(item->hDC, bounds.left, bounds.top, bounds.right, bounds.bottom, radius * 2, radius * 2);
-        SelectObject(item->hDC, oldPen);
-        SelectObject(item->hDC, oldBrush);
-        DeleteObject(pen);
-        DeleteObject(brush);
-
-        SetBkMode(item->hDC, TRANSPARENT);
-        SetTextColor(item->hDC, text);
-        HGDIOBJ oldFont = nullptr;
-        if (app->buttonFont) oldFont = SelectObject(item->hDC, app->buttonFont);
-        wchar_t label[128]{};
-        GetWindowTextW(item->hwndItem, label, static_cast<int>(std::size(label)));
-        RECT textBounds = item->rcItem;
-        DrawTextW(item->hDC, label, -1, &textBounds, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        if ((item->itemState & ODS_FOCUS) != 0 && !disabled) {
+        if (!app->graphics || !app->graphics->draw(*item, static_cast<float>(dpi), text,
+                                                   item->hwndItem == app->heading)) {
+            const int saved = SaveDC(item->hDC);
+            RECT bounds = item->rcItem;
+            const bool button = item->CtlType == ODT_BUTTON;
+            if (button) {
+                DrawFrameControl(item->hDC, &bounds, DFC_BUTTON, DFCS_BUTTONPUSH |
+                    ((item->itemState & ODS_SELECTED) ? DFCS_PUSHED : 0));
+            } else {
+                FillRect(item->hDC, &bounds, GetSysColorBrush(COLOR_WINDOW));
+            }
+            SelectObject(item->hDC, app->contentFont);
+            SetBkMode(item->hDC, TRANSPARENT);
+            SetTextColor(item->hDC, GetSysColor(disabled ? COLOR_GRAYTEXT : COLOR_WINDOWTEXT));
+            DrawTextW(item->hDC, text.c_str(), -1, &bounds, DT_NOPREFIX |
+                (button ? DT_CENTER | DT_VCENTER | DT_SINGLELINE : DT_WORDBREAK));
+            RestoreDC(item->hDC, saved);
+        }
+        if ((item->itemState & ODS_FOCUS) != 0 && !(item->itemState & ODS_NOFOCUSRECT) && !disabled) {
             RECT focus = item->rcItem;
             InflateRect(&focus, -px(5), -px(4));
             DrawFocusRect(item->hDC, &focus);
         }
-        if (oldFont) SelectObject(item->hDC, oldFont);
         return TRUE;
     }
     case WM_CTLCOLORSTATIC: {
         const HDC dc = reinterpret_cast<HDC>(wParam);
         const HWND child = reinterpret_cast<HWND>(lParam);
-        SetTextColor(dc, GetDlgCtrlID(child) == idHint ? RGB(104, 110, 120) : RGB(37, 42, 50));
+        SetTextColor(dc, GetDlgCtrlID(child) == idHint ? yeet::ui::rgb(yeet::ui::light.muted) : yeet::ui::rgb(yeet::ui::light.ink));
         SetBkMode(dc, TRANSPARENT);
         return reinterpret_cast<LRESULT>(GetSysColorBrush(COLOR_WINDOW));
     }
     case WM_CTLCOLOREDIT: {
         const HDC dc = reinterpret_cast<HDC>(wParam);
-        SetTextColor(dc, RGB(37, 42, 50));
+        SetTextColor(dc, yeet::ui::rgb(yeet::ui::light.ink));
         SetBkColor(dc, RGB(255, 255, 255));
         return reinterpret_cast<LRESULT>(GetSysColorBrush(COLOR_WINDOW));
     }
@@ -600,16 +731,21 @@ LRESULT CALLBACK windowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
         beginInstall(*app);
         return 0;
     case WM_COMMAND:
+        // Focus changes and other control notifications are not activations.
+        if (HIWORD(wParam) != BN_CLICKED || !lParam || app->page == Page::Installing ||
+            !IsWindowVisible(reinterpret_cast<HWND>(lParam)) ||
+            !IsWindowEnabled(reinterpret_cast<HWND>(lParam))) return 0;
         switch (LOWORD(wParam)) {
         case idNext: setPage(*app, Page::Location); return 0;
         case idBack: setPage(*app, Page::Welcome); return 0;
         case idBrowse: browseForFolder(*app); return 0;
         case idInstall: startInstall(*app); return 0;
+        case idPhpMyAdmin: return 0;
         case idCancel: DestroyWindow(window); return 0;
         case idFinish: {
             if constexpr (!uninstallMode) {
                 if (SendMessageW(app->launch, BM_GETCHECK, 0, 0) == BST_CHECKED) {
-                    const auto target = std::filesystem::path(selectedFolder(GetDlgItem(window, idLocation))) / L"yeet.exe";
+                    const auto target = std::filesystem::path(controlText(GetDlgItem(window, idLocation))) / L"yeet.exe";
                     ShellExecuteW(window, L"open", target.c_str(), nullptr, target.parent_path().c_str(), SW_SHOWNORMAL);
                 }
             }
@@ -644,9 +780,7 @@ LRESULT CALLBACK windowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
         PostQuitMessage(0);
         return 0;
     case WM_NCDESTROY:
-        if (app->headingFont) DeleteObject(app->headingFont);
         if (app->contentFont) DeleteObject(app->contentFont);
-        if (app->buttonFont) DeleteObject(app->buttonFont);
         if (app->bannerFont) DeleteObject(app->bannerFont);
         if (app->bannerCaptionFont) DeleteObject(app->bannerCaptionFont);
         if (app->banner) DeleteObject(app->banner);
@@ -681,15 +815,20 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     type.lpszClassName = windowClass;
     if (!RegisterClassExW(&type)) return 1;
     const int dpi = static_cast<int>(GetDpiForSystem());
-    HWND window = CreateWindowExW(WS_EX_DLGMODALFRAME, windowClass, L"Yeet Setup",
-        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, CW_USEDEFAULT, CW_USEDEFAULT,
-        MulDiv(840, dpi, 96), MulDiv(560, dpi, 96),
+    HWND window = CreateWindowExW(WS_EX_DLGMODALFRAME, windowClass, uninstallMode ? L"Uninstall Yeet" : L"Yeet Setup",
+        WS_OVERLAPPED | WS_CLIPCHILDREN | WS_CAPTION | WS_SYSMENU, CW_USEDEFAULT, CW_USEDEFAULT,
+        MulDiv(746, dpi, 96), MulDiv(452, dpi, 96),
         nullptr, nullptr, instance, &app);
     if (!window) return 1;
     ShowWindow(window, show);
     UpdateWindow(window);
     MSG message{};
     while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+        if (message.message == WM_KEYDOWN && message.wParam == VK_TAB) {
+            const HWND next = GetNextDlgTabItem(window, GetFocus(), GetKeyState(VK_SHIFT) < 0);
+            if (next) SetFocus(next);
+            continue;
+        }
         TranslateMessage(&message);
         DispatchMessageW(&message);
     }

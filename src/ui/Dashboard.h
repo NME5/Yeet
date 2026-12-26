@@ -62,7 +62,7 @@ class Dashboard {
     struct Item {
         std::wstring key, name, type, version, address, port, pid;
         std::filesystem::path directory;
-        bool site = false, running = false;
+        bool site = false, running = false, phpMyAdmin = false;
         std::wstring error;
     };
     struct View;

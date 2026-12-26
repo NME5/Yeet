@@ -7,3 +7,5 @@
 /bin/mysql/
 /data/
 /mysql-*.zip
+
+/bin/phpmyadmin/

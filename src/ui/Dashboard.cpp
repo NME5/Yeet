@@ -1,7 +1,6 @@
 #include "Dashboard.h"
 #include "../../resources/resource.h"
-#include <d2d1.h>
-#include <dwrite.h>
+#include "Graphics.h"
 #include <dwmapi.h>
 #include <shellapi.h>
 #include <windowsx.h>
@@ -13,17 +12,14 @@
 
 namespace yeet {
 namespace {
-using Microsoft::WRL::ComPtr;
+using namespace ui;
 using std::to_wstring;
 using std::wstring;
 using std::wstring_view;
-using Box = D2D1_RECT_F;
-using Color = unsigned;
 constexpr wchar_t className[] = L"Yeet.DashboardWindow";
 constexpr UINT finished = WM_APP + 21;
 constexpr UINT_PTR spinner = 1;
 constexpr int side = 184, bar = 58, footer = 32, rowHeight = 46;
-constexpr int regular = 0, medium = 1, captionFont = 2, title = 3, icon = 4, largeIcon = 5, windowIcon = 6;
 constexpr const wchar_t* pages[] = {L"Overview", L"Services", L"Sites", L"Databases", L"Settings"};
 constexpr const wchar_t* symbols[] = {L"\uE80F", L"\uE950", L"\uE774", L"\uEEDA", L"\uE713"};
 constexpr const wchar_t* locations[] = {L"www", L"config", L"logs"};
@@ -32,21 +28,6 @@ constexpr const wchar_t* labels[] = {L"Projects", L"Config", L"Logs"};
 Box box(int x, int y, int w, int h) {
     return D2D1::RectF(float(x), float(y), float(x + w), float(y + h));
 }
-void check(HRESULT hr) {
-    if (FAILED(hr))
-        throw std::runtime_error("Dashboard graphics unavailable");
-}
-struct Palette {
-    Color paper, sidebar, panel, stripe, line, ink, muted, accent, selection, field, hover, green, red;
-};
-constexpr Palette light = {0xffffff, 0xeef1f6, 0xf8f9fb, 0xf5f6f8, 0xe2e5eb, 0x1b1d22, 0x646974,
-                           0x086bdc, 0xdceafc, 0xedf0f4, 0xe1e5ec, 0x159457, 0xc73a42};
-constexpr Palette night = {0x202124, 0x27292e, 0x25262a, 0x292b30, 0x383a41, 0xf3f4f8, 0xb1b5bf,
-                           0x65adff, 0x244369, 0x34363c, 0x404249, 0x49d48c, 0xff878b};
-COLORREF rgb(Color c) {
-    return RGB((c >> 16) & 255, (c >> 8) & 255, c & 255);
-}
-
 struct Runtime {
     const wchar_t* key;
     const wchar_t* name;
@@ -66,35 +47,7 @@ bool contains(const wstring& value, const wstring& term) {
 }
 } // namespace
 
-struct Dashboard::Graphics {
-    ComPtr<ID2D1Factory> factory;
-    ComPtr<IDWriteFactory> write;
-    ComPtr<ID2D1HwndRenderTarget> canvas;
-    ComPtr<ID2D1SolidColorBrush> brush;
-    std::array<ComPtr<IDWriteTextFormat>, 7> fonts;
-    Palette p = light;
-
-    Graphics() {
-        check(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, factory.GetAddressOf()));
-        check(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
-                                  reinterpret_cast<IUnknown**>(write.GetAddressOf())));
-        constexpr float sizes[] = {13.5f, 14, 12, 19, 16, 28, 9};
-        for (int i = 0; i < int(fonts.size()); ++i) {
-            auto& f = fonts[i];
-            check(write->CreateTextFormat(
-                i >= icon ? L"Segoe MDL2 Assets" : L"Segoe UI", nullptr,
-                i == medium || i == title ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL,
-                DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, sizes[i], L"en-us", f.GetAddressOf()));
-            f->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            f->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-            if (i < icon) {
-                ComPtr<IDWriteInlineObject> ellipsis;
-                check(write->CreateEllipsisTrimmingSign(f.Get(), ellipsis.GetAddressOf()));
-                DWRITE_TRIMMING trim{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
-                f->SetTrimming(&trim, ellipsis.Get());
-            }
-        }
-    }
+struct Dashboard::Graphics : GraphicsBase<ID2D1HwndRenderTarget> {
     void release() {
         logo.Reset();
         brush.Reset();
@@ -153,28 +106,6 @@ struct Dashboard::Graphics {
         canvas->BeginDraw();
         canvas->Clear(D2D1::ColorF(p.paper));
     }
-    ID2D1Brush* ink(Color c, float alpha = 1) {
-        brush->SetColor(D2D1::ColorF(c, alpha));
-        return brush.Get();
-    }
-    void fill(Box b, Color c, float radius = 0, float alpha = 1) {
-        if (radius)
-            canvas->FillRoundedRectangle(D2D1::RoundedRect(b, radius, radius), ink(c, alpha));
-        else
-            canvas->FillRectangle(b, ink(c, alpha));
-    }
-    void dot(float x, float y, float r, Color c) { canvas->FillEllipse(D2D1::Ellipse({x, y}, r, r), ink(c)); }
-    void label(Box b, wstring_view s, Color c, int style = regular,
-               DWRITE_TEXT_ALIGNMENT align = DWRITE_TEXT_ALIGNMENT_LEADING) {
-        if (s.empty() || b.right <= b.left)
-            return;
-        auto& f = fonts[style];
-        f->SetTextAlignment(align);
-        canvas->DrawText(s.data(), UINT32(s.size()), f.Get(), b, ink(c), D2D1_DRAW_TEXT_OPTIONS_CLIP);
-    }
-    void center(Box b, wstring_view s, Color c, int style = regular) {
-        label(b, s, c, style, DWRITE_TEXT_ALIGNMENT_CENTER);
-    }
     void database(Box rect, Color c) {
         const float cx = (rect.left + rect.right) * .5f, cy = (rect.top + rect.bottom) * .5f;
         const float scale = (rect.bottom - rect.top) / 26;
@@ -192,9 +123,19 @@ struct Dashboard::Graphics {
     }
     void tile(int x, int y, int size, const Item& item) {
         if (item.site) {
-            fill(box(x, y + size / 6, size / 2, size / 2), 0x318fe0, size * .09f);
-            fill(box(x, y + size / 4, size, 2 * size / 3), 0x50b3fb, size * .10f);
-            fill(box(x + 1, y + size / 4, size - 2, 2), 0x96dafa, 1);
+            if (item.phpMyAdmin) {
+                fill(box(x, y, size, size), 0x086bdc, size * .22f);
+                const int inset = std::max(3, size / 6);
+                fill(box(x + inset, y + inset, size - inset * 2, size - inset * 2), 0xffffff, size * .10f);
+                fill(box(x + inset, y + inset, size - inset * 2, std::max(3, size / 7)),
+                     0xdceafc, size * .08f);
+                database(box(x + size * 29 / 100, y + size * 38 / 100,
+                             size * 42 / 100, size * 42 / 100), 0x086bdc);
+            } else {
+                fill(box(x, y + size / 6, size / 2, size / 2), 0x318fe0, size * .09f);
+                fill(box(x, y + size / 4, size, 2 * size / 3), 0x50b3fb, size * .10f);
+                fill(box(x + 1, y + size / 4, size - 2, 2), 0x96dafa, 1);
+            }
             return;
         }
         for (const auto& runtime : runtimes)
@@ -383,8 +324,13 @@ void Dashboard::refresh() {
         Item item;
         item.site = true;
         item.key = L"site/" + s.domain;
-        item.name = s.name;
-        item.type = s.documentRoot == s.directory ? L"Project" : L"Public folder";
+        const std::wstring leaf = s.directory.filename().wstring();
+        item.phpMyAdmin = leaf.size() == 10 &&
+            CompareStringOrdinal(leaf.data(), static_cast<int>(leaf.size()), L"phpmyadmin", 10, TRUE) == CSTR_EQUAL &&
+            std::filesystem::is_regular_file(s.directory / L"index.php");
+        item.name = item.phpMyAdmin ? L"phpMyAdmin" : s.name;
+        item.type = item.phpMyAdmin ? L"Database manager" :
+            s.documentRoot == s.directory ? L"Project" : L"Public folder";
         item.address = s.domain + L":" + to_wstring(settings_.httpPort);
         item.directory = s.directory;
         items_.push_back(std::move(item));
@@ -493,12 +439,12 @@ void Dashboard::paint() {
         if (enabled)
             area(b, t);
         const bool hot = enabled && hover_ == t;
-        g.fill(b, !enabled ? p.field : primary ? (hot ? 0x005ec6 : 0x096edc) : hot ? p.hover : p.field, 7);
+        g.buttonBackground(b, primary, enabled, hot);
         if (loading) {
             g.spin(int(b.left) + 14, int((b.top + b.bottom) / 2));
             b.left += 17;
         }
-        g.center(b, s, !enabled ? p.muted : primary ? 0xffffff : p.ink, captionFont);
+        g.buttonLabel(b, s, primary, enabled);
     };
     auto rule = [&](int x, int y, int width) { g.fill(box(x, y, width, 1), p.line); };
     if (mica_) {

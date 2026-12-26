@@ -63,7 +63,7 @@ set_target_properties(yeet_setup PROPERTIES
 target_compile_features(yeet_setup PRIVATE cxx_std_20)
 target_compile_definitions(yeet_setup PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 WINVER=0x0A00 YEET_VERSION=L"0.6.0")
 target_compile_options(yeet_setup PRIVATE /W4 /permissive- /utf-8 /EHsc)
-target_link_libraries(yeet_setup PRIVATE user32 shell32 advapi32 comctl32 ole32)
+target_link_libraries(yeet_setup PRIVATE user32 shell32 advapi32 comctl32 ole32 d2d1 dwrite)
 add_executable(yeet_uninstall WIN32
     resources/yeet.rc
     resources/setup.rc
@@ -77,8 +77,25 @@ set_target_properties(yeet_uninstall PROPERTIES
 target_compile_features(yeet_uninstall PRIVATE cxx_std_20)
 target_compile_definitions(yeet_uninstall PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 WINVER=0x0A00 YEET_VERSION=L"0.6.0" YEET_UNINSTALLER)
 target_compile_options(yeet_uninstall PRIVATE /W4 /permissive- /utf-8 /EHsc)
-target_link_libraries(yeet_uninstall PRIVATE user32 shell32 advapi32 comctl32 ole32)
-add_dependencies(yeet_setup yeet yeet_hosts_helper yeet_uninstall)
+target_link_libraries(yeet_uninstall PRIVATE user32 shell32 advapi32 comctl32 ole32 d2d1 dwrite)
+set(PHPMYADMIN_ARCHIVE "${CMAKE_CURRENT_SOURCE_DIR}/resources/packages/phpMyAdmin-5.2.3-all-languages.zip")
+set(PHPMYADMIN_STAGE "${CMAKE_CURRENT_BINARY_DIR}/optional/phpmyadmin/5.2.3")
+set(PHPMYADMIN_SOURCE "${PHPMYADMIN_STAGE}/phpMyAdmin-5.2.3-all-languages")
+add_custom_command(OUTPUT "${PHPMYADMIN_SOURCE}/index.php"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${PHPMYADMIN_STAGE}"
+    COMMAND "${CMAKE_COMMAND}" -E tar xvf "${PHPMYADMIN_ARCHIVE}"
+    WORKING_DIRECTORY "${PHPMYADMIN_STAGE}"
+    DEPENDS "${PHPMYADMIN_ARCHIVE}"
+    VERBATIM
+)
+add_custom_target(yeet_phpmyadmin_payload DEPENDS "${PHPMYADMIN_SOURCE}/index.php")
+add_dependencies(yeet_setup yeet yeet_hosts_helper yeet_uninstall yeet_phpmyadmin_payload)
+add_custom_command(TARGET yeet_setup POST_BUILD
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:yeet_setup>/bin/phpmyadmin/5.2.3"
+    COMMAND "${CMAKE_COMMAND}" -E copy_directory
+        "${PHPMYADMIN_SOURCE}" "$<TARGET_FILE_DIR:yeet_setup>/bin/phpmyadmin/5.2.3"
+    VERBATIM
+)
 add_custom_command(TARGET yeet POST_BUILD
     COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:yeet>/config/templates"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:yeet>/resources"
@@ -113,6 +130,7 @@ install(FILES
 install(FILES config/templates/site.conf.tpl DESTINATION config/templates)
 if(YEET_PACKAGE_RUNTIMES AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/bin")
     install(DIRECTORY bin/ DESTINATION bin)
+    install(DIRECTORY "${PHPMYADMIN_SOURCE}/" DESTINATION bin/phpmyadmin/5.2.3)
 endif()
 
 include(CTest)
