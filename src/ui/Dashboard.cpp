@@ -1,6 +1,7 @@
 #include "Dashboard.h"
 #include "../../resources/resource.h"
 #include "Graphics.h"
+#include "../core/Log.h"
 #include <dwmapi.h>
 #include <shellapi.h>
 #include <windowsx.h>
@@ -18,10 +19,11 @@ using std::wstring;
 using std::wstring_view;
 constexpr wchar_t className[] = L"Yeet.DashboardWindow";
 constexpr UINT finished = WM_APP + 21;
-constexpr UINT_PTR spinner = 1;
+constexpr UINT_PTR spinner = 1, activityTimer = 2;
 constexpr int side = 184, bar = 58, footer = 32, rowHeight = 46;
-constexpr const wchar_t* pages[] = {L"Overview", L"Services", L"Sites", L"Databases", L"Settings"};
-constexpr const wchar_t* symbols[] = {L"\uE80F", L"\uE950", L"\uE774", L"\uEEDA", L"\uE713"};
+constexpr int activityHeight = 142;
+constexpr const wchar_t* pages[] = {L"Services", L"Sites", L"Databases", L"Settings"};
+constexpr const wchar_t* symbols[] = {L"\uE950", L"\uE774", L"\uEEDA", L"\uE713"};
 constexpr const wchar_t* locations[] = {L"www", L"config", L"logs"};
 constexpr const wchar_t* labels[] = {L"Projects", L"Config", L"Logs"};
 
@@ -165,7 +167,7 @@ struct Dashboard::View {
         Target target;
     };
     std::vector<Area> areas;
-    int width = 0, height = 0, top = 0, capacity = 1, thumbY = 0, travel = 0;
+    int width = 0, height = 0, top = 0, capacity = 1, thumbY = 0, travel = 0, logTop = 0;
     Box search{};
     bool details = false;
     int end = 0;
@@ -249,6 +251,7 @@ bool Dashboard::show() {
         theme();
     }
     refresh();
+    refreshLogs();
     ShowWindow(window_, IsIconic(window_) ? SW_RESTORE : SW_SHOW);
     SetForegroundWindow(window_);
     UpdateWindow(window_);
@@ -276,8 +279,9 @@ void Dashboard::resize() {
     MoveWindow(search_, px(int(v.search.left) + 29), px(20), px(sw - 54), px(19), TRUE);
     v.details = inspector_ && v.width >= 966 && page_ != Page::Settings && v.height >= 526;
     v.end = v.width - (v.details ? 236 : 0);
-    v.top = bar + (page_ == Page::Overview ? 120 : 64) + 32;
-    v.capacity = std::max(1, (v.height - footer - v.top - 5) / rowHeight);
+    v.top = bar + 64 + 32;
+    v.logTop = page_ == Page::Services ? v.height - footer - activityHeight : v.height - footer;
+    v.capacity = std::max(1, (v.logTop - v.top - 5) / rowHeight);
     first_ = std::clamp(first_, 0, std::max(0, int(filtered_.size()) - v.capacity));
     v.areas.clear();
     invalidate();
@@ -336,6 +340,14 @@ void Dashboard::refresh() {
         items_.push_back(std::move(item));
     }
     filter();
+}
+
+void Dashboard::refreshLogs() {
+    auto lines = recentLogLines(5);
+    if (lines != logLines_) {
+        logLines_ = std::move(lines);
+        invalidate();
+    }
 }
 
 void Dashboard::filter() {
@@ -407,7 +419,6 @@ void Dashboard::paint() {
     const int w = v.width, h = v.height, right = v.end, left = side + 20, edge = right - 20;
     const int count = int(filtered_.size());
     const bool sites = page_ == Page::Sites, settings = page_ == Page::Settings;
-    const bool overview = page_ == Page::Overview;
     int running = 0, total = 0;
     const Item* selected = nullptr;
     int selectedIndex = -1;
@@ -462,18 +473,18 @@ void Dashboard::paint() {
         area(b, t);
         if (active || hover_ == t)
             g.fill(b, active ? p.selection : p.hover, 7);
-        if (t == Target{Action::Navigate, 3})
+        if (t == Target{Action::Navigate, 2})
             g.database(box(18, y + 3, 25, 28), p.accent);
         else
             g.center(box(18, y, 25, 34), glyph, p.accent, icon);
         g.label(box(50, y, 121, 34), label, p.ink, active ? medium : regular);
     };
-    for (int i = 0; i < 4; ++i)
-        nav(90 + i * 36, {Action::Navigate, i}, symbols[i], pages[i], int(page_) == i);
-    g.label(box(21, 249, 145, 24), L"Locations", p.muted, captionFont);
     for (int i = 0; i < 3; ++i)
-        nav(276 + i * 36, {Action::Folder, i}, L"\uE8B7", labels[i], false);
-    nav(h - 49, {Action::Navigate, 4}, symbols[4], pages[4], settings);
+        nav(90 + i * 36, {Action::Navigate, i}, symbols[i], pages[i], int(page_) == i);
+    g.label(box(21, 213, 145, 24), L"Locations", p.muted, captionFont);
+    for (int i = 0; i < 3; ++i)
+        nav(240 + i * 36, {Action::Folder, i}, L"\uE8B7", labels[i], false);
+    nav(h - 49, {Action::Navigate, 3}, symbols[3], pages[3], settings);
 
     g.fill(box(side, 0, w - side, bar), p.panel);
     rule(side, bar - 1, w - side);
@@ -530,10 +541,6 @@ void Dashboard::paint() {
                                          g.ink(p.muted), D2D1_DRAW_TEXT_OPTIONS_CLIP);
         }
     } else {
-        if (overview) {
-            g.label(box(left, bar + 10, edge - left, 36), L"Local environment", p.ink, title);
-            button(box(edge - 108, bar + 14, 108, 29), {Action::Navigate, 2}, projects + L"   ›");
-        }
         const int y = v.top - 96;
         const bool all = busy_ && busyService_.empty();
         if (sites) {
@@ -601,7 +608,8 @@ void Dashboard::paint() {
             }
         }
         if (count == 0) {
-            const int cy = top + std::max(52, (h - top - footer) / 2 - 25);
+            const int emptyBottom = page_ == Page::Services ? v.logTop : h - footer;
+            const int cy = top + std::max(52, (emptyBottom - top) / 2 - 25);
             g.center(box(left, cy - 36, usable, 35), query_.empty() ? symbols[int(page_)] : L"\uE721", p.muted,
                      largeIcon);
             g.center(box(left, cy + 4, usable, 27),
@@ -622,6 +630,30 @@ void Dashboard::paint() {
             v.thumbY = top + 4 + first_ * v.travel / (count - v.capacity);
             g.fill(box(right - 10, v.thumbY, 5, thumb), p.muted, 2.5f, .65f);
             area(box(right - 17, v.thumbY, 16, thumb), {Action::Scroll});
+        }
+
+        if (page_ == Page::Services) {
+            const int logHeight = h - footer - v.logTop;
+            g.fill(box(left, v.logTop, usable, logHeight), p.panel, 8);
+            g.fill(box(left, v.logTop, usable, 1), p.line);
+            g.label(box(left + 12, v.logTop + 5, usable - 130, 28), L"Activity log", p.ink, medium);
+            button(box(edge - 104, v.logTop + 5, 104, 28), {Action::Folder, 2}, L"Open logs");
+            const int visible = static_cast<int>(std::min<std::size_t>(4, logLines_.size()));
+            if (visible == 0) {
+                g.label(box(left + 12, v.logTop + 35, usable - 24, 22),
+                        L"No service activity yet.", p.muted, captionFont);
+            } else {
+                const int firstLine = int(logLines_.size()) - visible;
+                for (int i = 0; i < visible; ++i) {
+                    const auto& line = logLines_[firstLine + i];
+                    const Color color = line.find(L"[ERROR]") != wstring::npos ? p.red
+                                      : line.find(L"[WARN]") != wstring::npos ? p.accent
+                                      : line.find(L"[OK]") != wstring::npos ? p.green
+                                                                            : p.muted;
+                    g.label(box(left + 12, v.logTop + 33 + i * 21, usable - 24, 21),
+                            line, color, captionFont);
+                }
+            }
         }
 
         if (v.details) {
@@ -939,7 +971,7 @@ bool Dashboard::translate(const MSG& msg) {
         refresh();
         return true;
     }
-    if (GetKeyState(VK_CONTROL) < 0 && key >= '1' && key <= '5') {
+    if (GetKeyState(VK_CONTROL) < 0 && key >= '1' && key <= '4') {
         navigate(Page(key - '1'));
         return true;
     }
@@ -1050,8 +1082,12 @@ LRESULT Dashboard::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         break;
     case WM_TIMER:
-        if (wp == spinner && busy_ && IsWindowVisible(hwnd) && !IsIconic(hwnd))
-            invalidate();
+        if (wp == spinner) {
+            if (busy_ && IsWindowVisible(hwnd) && !IsIconic(hwnd))
+                invalidate();
+        } else if (wp == activityTimer) {
+            refreshLogs();
+        }
         return 0;
     case finished:
         finishOperation();
@@ -1130,10 +1166,14 @@ LRESULT Dashboard::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         ShowWindow(hwnd, SW_HIDE);
         return 0;
     case WM_SHOWWINDOW:
-        if (!wp)
+        if (!wp) {
+            KillTimer(hwnd, activityTimer);
             graphics_->release();
-        else
+        } else {
+            SetTimer(hwnd, activityTimer, 700, nullptr);
+            refreshLogs();
             invalidate();
+        }
         break;
     case WM_NCDESTROY:
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);

@@ -1,7 +1,9 @@
 #include "Log.h"
 #include "Win32.h"
 
+#include <algorithm>
 #include <condition_variable>
+#include <cwchar>
 #include <deque>
 #include <filesystem>
 #include <mutex>
@@ -18,8 +20,7 @@ void writeLog(std::wstring_view message) noexcept {
         const auto directory = std::filesystem::path(std::wstring_view(module, length)).parent_path() / L"logs";
         if (!CreateDirectoryW(directory.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) return;
         const auto file = directory / L"yeet.log";
-        std::wstring line = std::to_wstring(GetTickCount64()) + L" ";
-        line.append(message);
+        std::wstring line(message);
         line += L"\r\n";
         const int count = WideCharToMultiByte(CP_UTF8, 0, line.data(), static_cast<int>(line.size()), nullptr, 0, nullptr, nullptr);
         if (count <= 0) return;
@@ -55,13 +56,39 @@ public:
     }
     void enqueue(std::wstring_view message) noexcept {
         try {
+            constexpr size_t maximumMessage = 1024;
+            SYSTEMTIME now{};
+            GetLocalTime(&now);
+            wchar_t timestamp[16]{};
+            swprintf_s(timestamp, std::size(timestamp), L"%02u:%02u:%02u",
+                       static_cast<unsigned>(now.wHour), static_cast<unsigned>(now.wMinute),
+                       static_cast<unsigned>(now.wSecond));
+            std::wstring line = L"[";
+            line += timestamp;
+            line += L"] ";
+            line.append(message.substr(0, maximumMessage));
+
             std::unique_lock lock(mutex_, std::try_to_lock);
             if (!lock || stopping_ || queue_.size() >= 256) return;
-            constexpr size_t maximumMessage = 1024;
-            queue_.emplace_back(message.substr(0, maximumMessage));
+            queue_.push_back(line);
+            history_.push_back(std::move(line));
+            if (history_.size() > 64) history_.pop_front();
             lock.unlock();
             ready_.notify_one();
         } catch (...) { }
+    }
+    std::vector<std::wstring> recent(std::size_t maximum) const noexcept {
+        try {
+            std::vector<std::wstring> result;
+            std::lock_guard lock(mutex_);
+            const size_t start = history_.size() > maximum ? history_.size() - maximum : 0;
+            result.reserve(history_.size() - start);
+            for (size_t i = start; i < history_.size(); ++i)
+                result.push_back(history_[i]);
+            return result;
+        } catch (...) {
+            return {};
+        }
     }
 private:
     void run() noexcept {
@@ -77,18 +104,31 @@ private:
             writeLog(message);
         }
     }
-    std::mutex mutex_;
+    mutable std::mutex mutex_;
     std::condition_variable ready_;
     std::deque<std::wstring> queue_;
+    std::deque<std::wstring> history_;
     bool stopping_ = false;
     std::thread worker_;
 };
+
+Logger& sharedLogger() {
+    static Logger logger;
+    return logger;
+}
 }
 
 void logEvent(std::wstring_view message) noexcept {
     try {
-        static Logger logger;
-        logger.enqueue(message);
+        sharedLogger().enqueue(message);
     } catch (...) { }
+}
+
+std::vector<std::wstring> recentLogLines(std::size_t maximum) noexcept {
+    try {
+        return sharedLogger().recent(maximum);
+    } catch (...) {
+        return {};
+    }
 }
 }

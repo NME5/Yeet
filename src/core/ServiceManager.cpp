@@ -1,5 +1,4 @@
 #include "ServiceManager.h"
-#include "Log.h"
 #include "ServiceRegistry.h"
 #include <algorithm>
 namespace yeet {
@@ -165,7 +164,6 @@ ServiceResult ServiceManager::shutdown() {
     return result;
 }
 ServiceResult ServiceManager::command(Operation operation, std::wstring_view name) {
-    logEvent(L"service command requested");
     // Serialize whole stack transactions as well as individual commands in this
     // Windows session. Per-runtime file locks still protect persisted identity.
     UniqueHandle mutex(CreateMutexW(nullptr, FALSE, L"Local\\Yeet.ServiceCommands"));

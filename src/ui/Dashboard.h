@@ -16,6 +16,7 @@ class Dashboard {
 
     bool show();
     void refresh();
+    void refreshLogs();
     void setSites(std::vector<ProjectSite> sites);
     bool busy() const noexcept { return busy_; }
     void setNotificationWindow(HWND window) noexcept { notificationWindow_ = window; }
@@ -24,7 +25,6 @@ class Dashboard {
 
   private:
     enum class Page {
-        Overview,
         Services,
         Sites,
         Databases,
@@ -98,6 +98,7 @@ class Dashboard {
     AppSettings settings_;
     std::vector<Item> items_;
     std::vector<ProjectSite> sites_;
+    std::vector<std::wstring> logLines_;
     std::vector<int> filtered_;
     Page page_ = Page::Services;
     std::vector<Page> back_, forward_;

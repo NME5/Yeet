@@ -106,6 +106,7 @@ int Tray::run() {
         DWORD watchError = 0;
         watcher_.start(appDirectory / L"www", [window = window_] { PostMessageW(window, siteChangedMessage, 0, 0); }, watchError);
     }
+    logEvent(L"[INFO] Yeet tray is ready.");
     if (services_.settings().autoStart) showResult(window_, services_.startAll());
     if (!dashboard_.show()) reportError(window_, L"Could not open the Yeet dashboard.", GetLastError());
 
@@ -365,7 +366,7 @@ LRESULT Tray::handleMessage(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             const auto sites = ConfigManager::rescan(appDirectory, services_.settings().httpPort,
                 services_.settings().fastcgiPort, services_.settings().tld);
             dashboard_.setSites(sites);
-            logEvent(L"www project discovery completed");
+            logEvent(L"[INFO] " + std::to_wstring(sites.size()) + L" sites found in www.");
             const auto reload = services_.reloadNginx();
             icon_.uFlags = NIF_INFO;
             wcscpy_s(icon_.szInfoTitle, L"Yeet sites updated");
@@ -379,7 +380,6 @@ LRESULT Tray::handleMessage(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         return 0;
     }
     if (message == serviceExitMessage) {
-        logEvent(L"managed service process exited");
         dashboard_.refresh();
         icon_.uFlags = NIF_INFO;
         wcscpy_s(icon_.szInfoTitle, L"Yeet service stopped");
@@ -412,7 +412,7 @@ LRESULT Tray::handleMessage(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             dashboard_.waitForOperation();
             const auto stopped = services_.shutdown();
             servicesStopped_ = true;
-            if (stopped.exitCode) logEvent(L"session ended while service shutdown was incomplete");
+            if (stopped.exitCode) logEvent(L"[ERROR] Session ended while service shutdown was incomplete.");
             DestroyWindow(window);
         }
         return 0;
@@ -422,7 +422,7 @@ LRESULT Tray::handleMessage(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         if (!servicesStopped_) {
             const auto stopped = services_.shutdown();
             servicesStopped_ = true;
-            if (stopped.exitCode) logEvent(L"tray exited with one or more services still active");
+            if (stopped.exitCode) logEvent(L"[ERROR] Yeet exited with one or more services still active.");
         }
         removeIcon();
         PostQuitMessage(0);

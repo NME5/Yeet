@@ -2,6 +2,7 @@
 #include "PhpService.h"
 #include "PortChecker.h"
 #include "DatabaseService.h"
+#include "Log.h"
 
 namespace yeet {
 namespace {
@@ -35,6 +36,9 @@ void ServiceRuntime::setNotificationWindow(HWND window) noexcept {
 void CALLBACK ServiceRuntime::processExited(void* context, BOOLEAN) noexcept {
     auto* runtime = static_cast<ServiceRuntime*>(context);
     if (runtime->notificationWindow_ && !runtime->expectedExit_.load(std::memory_order_acquire)) {
+        try {
+            logEvent(L"[ERROR] " + runtime->config_.name + L" process exited unexpectedly.");
+        } catch (...) { }
         PostMessageW(runtime->notificationWindow_, serviceExitMessage, 0, 0);
     }
 }
@@ -201,6 +205,14 @@ bool ServiceRuntime::saveService(HANDLE state, DWORD& error) const {
 }
 
 ServiceResult ServiceRuntime::execute(Operation operation) {
+    std::wstring_view action = L"operation";
+    switch (operation) {
+    case Operation::Start: action = L"start"; break;
+    case Operation::Stop: action = L"stop"; break;
+    case Operation::Restart: action = L"restart"; break;
+    case Operation::Status: action = L"status"; break;
+    case Operation::Reload: action = L"reload"; break;
+    }
     expectedExit_.store(operation == Operation::Stop || operation == Operation::Restart, std::memory_order_release);
     ServiceResult result;
     try {
@@ -208,12 +220,22 @@ ServiceResult ServiceRuntime::execute(Operation operation) {
         else if (!nginx_) result = executeDatabase(operation);
         else result = executeNginx(operation);
     } catch (...) {
+        logEvent(L"[ERROR] " + config_.name + L" " + std::wstring(action) + L" failed unexpectedly.");
         refreshProcessWait();
         expectedExit_.store(false, std::memory_order_release);
         throw;
     }
     refreshProcessWait();
     expectedExit_.store(false, std::memory_order_release);
+    if (operation != Operation::Status) {
+        std::wstring event = result.exitCode ? L"[ERROR] " : L"[OK] ";
+        event += config_.name;
+        event += L" ";
+        event += action;
+        event += L": ";
+        event.append(result.message, 0, result.message.find_first_of(L"\r\n"));
+        logEvent(event);
+    }
     return result;
 }
 
