@@ -212,7 +212,7 @@ std::filesystem::path extractEmbeddedPackage() {
         std::filesystem::remove_all(folder);
         fail(L"Could not locate Windows PowerShell.");
     }
-    const auto powershell = std::filesystem::path(system).parent_path() /
+    const auto powershell = std::filesystem::path(system) /
         L"WindowsPowerShell" / L"v1.0" / L"powershell.exe";
     const auto command = L"$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.IO.Compression.FileSystem; "
         L"[System.IO.Compression.ZipFile]::ExtractToDirectory('" + escapePowerShell(archive.native()) +
@@ -223,8 +223,9 @@ std::filesystem::path extractEmbeddedPackage() {
     PROCESS_INFORMATION process{};
     if (!CreateProcessW(powershell.c_str(), commandLine.data(), nullptr, nullptr, FALSE,
         CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process)) {
+        const DWORD error = GetLastError();
         std::filesystem::remove_all(folder);
-        fail(L"Windows could not unpack the offline Yeet package.");
+        fail(L"Could not start Windows PowerShell (error " + std::to_wstring(error) + L").");
     }
     WaitForSingleObject(process.hProcess, INFINITE);
     DWORD exitCode = 1;
