@@ -739,6 +739,7 @@ void startInstall(Installer& app) {
         return;
     }
     app.target = std::filesystem::path(folder);
+    app.installPhpMyAdmin = !uninstallMode && SendMessageW(app.phpMyAdmin, BM_GETCHECK, 0, 0) == BST_CHECKED;
     app.removeUserData = uninstallMode && SendMessageW(app.removeData, BM_GETCHECK, 0, 0) == BST_CHECKED;
     app.addYeetToPath = SendMessageW(app.addToPath, BM_GETCHECK, 0, 0) == BST_CHECKED;
     app.createDesktopShortcut = SendMessageW(app.desktopShortcut, BM_GETCHECK, 0, 0) == BST_CHECKED;
