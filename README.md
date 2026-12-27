@@ -8,7 +8,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/NME5/Yeet/releases/download/v1.0.0/Yeet-Setup-v1.0.0-x64-offline.exe">Download</a> ·
+  <a href="https://github.com/NME5/Yeet/releases/download/v1.0.0/Yeet-Setup-v1.0.0-x64.exe">Download</a> ·
   <a href="#quick-start">Quick start</a> ·
   <a href="docs/GETTING_STARTED.md">Setup guide</a> ·
   <a href="https://github.com/NME5/Yeet/issues">Issues</a>
@@ -16,8 +16,8 @@
 
 ## Quick start
 
-1. Download and run [Yeet Setup for Windows x64](https://github.com/NME5/Yeet/releases/download/v1.0.0/Yeet-Setup-v1.0.0-x64-offline.exe). On the second page, choose an install folder. The default is Yeet on the Windows drive (for example, `C:\Yeet`).
-2. The setup already includes Nginx, PHP, and MySQL. You can select phpMyAdmin in the wizard.
+1. Download and run [Yeet Setup for Windows x64](https://github.com/NME5/Yeet/releases/download/v1.0.0/Yeet-Setup-v1.0.0-x64.exe). Choose an install folder in the wizard. The default is `C:\Yeet`.
+2. The one-file offline setup includes Nginx, PHP, and MySQL. You can select phpMyAdmin as an optional component.
 3. Open a new CMD or PowerShell window. Run `yeet` with no arguments to open the dashboard and tray app.
 
 From any folder in a new CMD or PowerShell window, use the CLI:
@@ -51,7 +51,7 @@ ctest --test-dir build -C Release --output-on-failure
 
 To include the local `bin` runtimes in the installer package, configure with `-DYEET_PACKAGE_RUNTIMES=ON` before building. See the setup guide for the packaging command.
 
-To build a standalone setup from a package folder or ZIP, install Inno Setup 7 and run [packaging/build-installer.ps1](packaging/build-installer.ps1). The script writes the versioned single-file installer under build/installer.
+To build the standalone setup from a package folder or ZIP, run [packaging/build-installer.ps1](packaging/build-installer.ps1) after configuring Yeet with MSVC. The script adds the bundled phpMyAdmin component, embeds the offline package in the native wizard, and writes one installer under `build/installer`.
 
 ## Contributing
 

@@ -2,6 +2,7 @@ cmake_minimum_required(VERSION 3.24)
 project(Yeet VERSION 1.0.0 LANGUAGES CXX)
 enable_language(RC)
 option(YEET_PACKAGE_RUNTIMES "Include local bin runtime folders in the installed package" OFF)
+set(YEET_SETUP_PAYLOAD "" CACHE FILEPATH "ZIP package embedded in the Yeet setup executable")
 
 if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR "Yeet requires MSVC targeting x64 Windows.")
@@ -64,6 +65,18 @@ target_compile_features(yeet_setup PRIVATE cxx_std_20)
 target_compile_definitions(yeet_setup PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 WINVER=0x0A00 YEET_VERSION=L"${PROJECT_VERSION}")
 target_compile_options(yeet_setup PRIVATE /W4 /permissive- /utf-8 /EHsc)
 target_link_libraries(yeet_setup PRIVATE user32 shell32 advapi32 comctl32 ole32 d2d1 dwrite)
+if(YEET_SETUP_PAYLOAD)
+    if(NOT EXISTS "${YEET_SETUP_PAYLOAD}")
+        message(FATAL_ERROR "YEET_SETUP_PAYLOAD does not exist: ${YEET_SETUP_PAYLOAD}")
+    endif()
+    file(TO_CMAKE_PATH "${YEET_SETUP_PAYLOAD}" YEET_SETUP_PAYLOAD_RC_PATH)
+    configure_file(resources/setup_payload.rc.in "${CMAKE_CURRENT_BINARY_DIR}/setup_payload.rc" @ONLY)
+    set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/setup_payload.rc" PROPERTIES
+        OBJECT_DEPENDS "${YEET_SETUP_PAYLOAD}")
+    target_sources(yeet_setup PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/setup_payload.rc")
+    target_compile_definitions(yeet_setup PRIVATE YEET_EMBEDDED_PAYLOAD=1)
+    target_link_libraries(yeet_setup PRIVATE crypt32)
+endif()
 add_executable(yeet_uninstall WIN32
     resources/yeet.rc
     resources/setup.rc

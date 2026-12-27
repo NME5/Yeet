@@ -3,11 +3,13 @@
 #include <shlobj.h>
 #include <shobjidl.h>
 #include <shellapi.h>
+#include <wincrypt.h>
 #include "../../resources/resource.h"
 
 #include "../ui/Graphics.h"
 #include <optional>
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <iterator>
 #include <filesystem>
@@ -148,6 +150,95 @@ bool samePathEntry(std::wstring_view left, std::wstring_view right) {
     const auto normalizedLeft = normalizedPathEntry(std::wstring(left));
     const auto normalizedRight = normalizedPathEntry(std::wstring(right));
     return CompareStringOrdinal(normalizedLeft.c_str(), -1, normalizedRight.c_str(), -1, TRUE) == CSTR_EQUAL;
+}
+
+std::wstring escapePowerShell(std::wstring_view value) {
+    std::wstring result;
+    result.reserve(value.size());
+    for (const wchar_t character : value) {
+        result.push_back(character);
+        if (character == L'\'') result.push_back(L'\'');
+    }
+    return result;
+}
+
+std::wstring encodePowerShell(std::wstring_view command) {
+    DWORD size = 0;
+    if (!CryptBinaryToStringW(reinterpret_cast<const BYTE*>(command.data()),
+        static_cast<DWORD>(command.size() * sizeof(wchar_t)), CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF,
+        nullptr, &size)) fail(L"Could not prepare the embedded Yeet package.");
+    std::wstring encoded(size, L'\0');
+    if (!CryptBinaryToStringW(reinterpret_cast<const BYTE*>(command.data()),
+        static_cast<DWORD>(command.size() * sizeof(wchar_t)), CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF,
+        encoded.data(), &size)) fail(L"Could not prepare the embedded Yeet package.");
+    if (!encoded.empty() && encoded.back() == L'\0') encoded.pop_back();
+    return encoded;
+}
+
+std::filesystem::path extractEmbeddedPackage() {
+#ifdef YEET_EMBEDDED_PAYLOAD
+    HMODULE module = GetModuleHandleW(nullptr);
+    HRSRC resource = FindResourceW(module, MAKEINTRESOURCEW(IDR_SETUP_PAYLOAD), RT_RCDATA);
+    if (!resource) fail(L"The offline Yeet package is missing from this installer.");
+    const DWORD size = SizeofResource(module, resource);
+    HGLOBAL loaded = LoadResource(module, resource);
+    const auto* bytes = loaded ? static_cast<const BYTE*>(LockResource(loaded)) : nullptr;
+    if (!bytes || !size) fail(L"The offline Yeet package could not be read.");
+
+    wchar_t temp[MAX_PATH]{};
+    if (!GetTempPathW(MAX_PATH, temp)) fail(L"Could not locate the Windows temporary folder.");
+    wchar_t unique[MAX_PATH]{};
+    if (!GetTempFileNameW(temp, L"Yeet", 0, unique)) fail(L"Could not prepare the offline package folder.");
+    DeleteFileW(unique);
+    if (!CreateDirectoryW(unique, nullptr)) fail(L"Could not create the offline package folder.");
+    const std::filesystem::path folder(unique);
+    const auto archive = folder / L"YeetPayload.zip";
+    HANDLE file = CreateFileW(archive.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+        FILE_ATTRIBUTE_TEMPORARY, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        std::filesystem::remove_all(folder);
+        fail(L"Could not write the embedded Yeet package.");
+    }
+    DWORD written = 0;
+    const BOOL writeOk = WriteFile(file, bytes, size, &written, nullptr);
+    CloseHandle(file);
+    if (!writeOk || written != size) {
+        std::filesystem::remove_all(folder);
+        fail(L"Could not write the embedded Yeet package.");
+    }
+
+    wchar_t system[MAX_PATH]{};
+    if (!GetSystemDirectoryW(system, MAX_PATH)) {
+        std::filesystem::remove_all(folder);
+        fail(L"Could not locate Windows PowerShell.");
+    }
+    const auto powershell = std::filesystem::path(system).parent_path() /
+        L"WindowsPowerShell" / L"v1.0" / L"powershell.exe";
+    const auto command = L"$ErrorActionPreference='Stop'; Expand-Archive -LiteralPath '" +
+        escapePowerShell(archive.native()) + L"' -DestinationPath '" + escapePowerShell(folder.native()) + L"' -Force";
+    const auto encoded = encodePowerShell(command);
+    std::wstring commandLine = L"\"" + powershell.native() + L"\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " + encoded;
+    STARTUPINFOW startup{sizeof(startup)};
+    PROCESS_INFORMATION process{};
+    if (!CreateProcessW(powershell.c_str(), commandLine.data(), nullptr, nullptr, FALSE,
+        CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process)) {
+        std::filesystem::remove_all(folder);
+        fail(L"Windows could not unpack the offline Yeet package.");
+    }
+    WaitForSingleObject(process.hProcess, INFINITE);
+    DWORD exitCode = 1;
+    GetExitCodeProcess(process.hProcess, &exitCode);
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+    std::filesystem::remove(archive);
+    if (exitCode != 0) {
+        std::filesystem::remove_all(folder);
+        fail(L"Windows could not unpack the offline Yeet package.");
+    }
+    return folder;
+#else
+    return {};
+#endif
 }
 
 void setUserPathEntry(const std::filesystem::path& folder, bool add) {
@@ -325,6 +416,19 @@ void copyDirectory(const std::filesystem::path& source, const std::filesystem::p
     if (error) fail(L"Could not copy Yeet's runtime files.");
 }
 
+std::filesystem::path findPhpMyAdminPackage(const std::filesystem::path& package) {
+    const std::array candidates{
+        package / L"optional" / L"phpmyadmin" / L"5.2.3",
+        package / L"bin" / L"phpmyadmin" / L"5.2.3"
+    };
+    std::error_code error;
+    for (const auto& candidate : candidates) {
+        if (std::filesystem::is_regular_file(candidate / L"index.php", error)) return candidate;
+        error.clear();
+    }
+    return {};
+}
+
 void configurePhpMyAdminPhp(const std::filesystem::path& root) {
     const auto phpRoot = root / L"bin" / L"php";
     std::error_code error;
@@ -439,8 +543,8 @@ void installPackage(const std::filesystem::path& source, const std::filesystem::
     copyFile(package / L"yeet.ini", destination / L"yeet.ini", false);
     copyDirectory(package / L"bin", destination / L"bin", false);
     if (installPhpMyAdmin) {
-        const auto phpMyAdmin = package / L"bin" / L"phpmyadmin" / L"5.2.3";
-        if (!std::filesystem::is_directory(phpMyAdmin))
+        const auto phpMyAdmin = findPhpMyAdminPackage(package);
+        if (phpMyAdmin.empty())
             fail(L"phpMyAdmin is missing from this installer package.");
         copyDirectory(phpMyAdmin, destination / L"www" / L"phpmyadmin", false);
         configurePhpMyAdminPhp(destination);
@@ -660,13 +764,22 @@ void beginInstall(Installer& app) {
     try {
         app.worker = std::thread([&app, target, removeUserData, installPhpMyAdmin, addYeetToPath, createDesktopShortcut] {
             std::wstring message;
+            std::filesystem::path temporaryPackage;
             try {
                 if constexpr (uninstallMode) removePackage(target, removeUserData);
-                else installPackage(app.source, target, installPhpMyAdmin, addYeetToPath, createDesktopShortcut);
+                else {
+                    temporaryPackage = extractEmbeddedPackage();
+                    const auto& package = temporaryPackage.empty() ? app.source : temporaryPackage;
+                    installPackage(package, target, installPhpMyAdmin, addYeetToPath, createDesktopShortcut);
+                }
             } catch (const std::wstring& exception) {
                 message = exception;
             } catch (...) {
                 message = L"An unexpected error occurred during the Yeet operation.";
+            }
+            if (!temporaryPackage.empty()) {
+                std::error_code error;
+                std::filesystem::remove_all(temporaryPackage, error);
             }
             {
                 std::lock_guard lock(app.resultMutex);
@@ -739,8 +852,10 @@ LRESULT CALLBACK windowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
         for (HWND button : {app->browse, app->back, app->next, app->install, app->finish, app->cancel}) {
             SetWindowSubclass(button, wizardButtonProc, 1, 0);
         }
-        app->phpMyAdminAvailable = std::filesystem::is_directory(
-            app->source / L"bin" / L"phpmyadmin" / L"5.2.3");
+        app->phpMyAdminAvailable = !findPhpMyAdminPackage(app->source).empty();
+#ifdef YEET_EMBEDDED_PAYLOAD
+        app->phpMyAdminAvailable = true;
+#endif
         if (app->phpMyAdminAvailable)
             SetWindowTextW(app->hint, L"phpMyAdmin will be available at /phpmyadmin. You can choose this optional component.");
         else

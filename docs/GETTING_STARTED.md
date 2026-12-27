@@ -4,7 +4,7 @@ Yeet is a native Windows dashboard, tray app, and CLI for local web development 
 
 ## Install and launch
 
-Download [Yeet Setup for Windows x64](https://github.com/NME5/Yeet/releases/download/v1.0.0/Yeet-Setup-v1.0.0-x64-offline.exe) and run it. It contains Nginx, PHP, MySQL, and optional phpMyAdmin, and opens the Yeet wizard after unpacking locally. Click Next and choose the install folder or use the default on the Windows drive (for example, `C:\Yeet`).
+Download [Yeet Setup for Windows x64](https://github.com/NME5/Yeet/releases/download/v1.0.0/Yeet-Setup-v1.0.0-x64.exe) and run it. The one-file offline setup contains Nginx, PHP, MySQL, and optional phpMyAdmin. Choose an install folder or use the default `C:\Yeet`.
 
 The installer adds the Yeet folder to your user PATH and creates a Desktop shortcut by default. Both options can be unchecked on the component page. Open a new CMD or PowerShell window for the PATH change to take effect. The uninstaller removes the Yeet PATH entry and Desktop shortcut.
 
@@ -117,4 +117,4 @@ cmake --build build --config Release
 cmake --install build --config Release --prefix build\package
 ```
 
-For a single-file installer, install Inno Setup 7 and run packaging/build-installer.ps1 from the repository root with -PackagePath build\package. If that folder is absent, the script uses the matching build/Yeet-v<version>-windows-x64.zip. It creates build/installer/Yeet-Setup-v<version>-x64.exe and launches the existing Yeet install wizard; the custom Yeet uninstaller remains the only uninstall entry. The build and installer do not download runtimes.
+For the single-file installer, run packaging/build-installer.ps1 from the repository root with -PackagePath build\package. If that folder is absent, the script uses the matching build/Yeet-v<version>-windows-x64.zip. It adds phpMyAdmin as an optional component, embeds the package in the native Yeet wizard, and creates build/installer/Yeet-Setup-v<version>-x64.exe. The build and installer do not download runtimes.

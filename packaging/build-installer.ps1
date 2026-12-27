@@ -1,8 +1,6 @@
 [CmdletBinding()]
 param(
-    [string]$PackagePath,
-    [string]$InnoCompiler,
-    [string]$SetupExe
+    [string]$PackagePath
 )
 
 $ErrorActionPreference = 'Stop'
@@ -10,127 +8,98 @@ $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $buildRoot = Join-Path $repoRoot 'build'
 $projectText = Get-Content -LiteralPath (Join-Path $repoRoot 'CMakeLists.txt') -Raw
 $versionMatch = [regex]::Match($projectText, '(?im)^project\s*\(\s*Yeet\s+VERSION\s+([0-9]+(?:\.[0-9]+){2})')
-if (-not $versionMatch.Success) {
-    throw 'Could not read the Yeet version from CMakeLists.txt.'
-}
+if (-not $versionMatch.Success) { throw 'Could not read the Yeet version from CMakeLists.txt.' }
 $version = $versionMatch.Groups[1].Value
-
-if (-not (Test-Path -LiteralPath $buildRoot -PathType Container)) {
-    New-Item -ItemType Directory -Path $buildRoot | Out-Null
-}
 
 if ([string]::IsNullOrWhiteSpace($PackagePath)) {
     $defaultFolder = Join-Path $buildRoot 'package'
     $defaultZip = Join-Path $buildRoot "Yeet-v$version-windows-x64.zip"
-    if (Test-Path -LiteralPath $defaultFolder -PathType Container) {
-        $PackagePath = $defaultFolder
-    } else {
-        $PackagePath = $defaultZip
-    }
+    $PackagePath = if (Test-Path -LiteralPath $defaultFolder -PathType Container) { $defaultFolder } else { $defaultZip }
 }
-if (-not [IO.Path]::IsPathRooted($PackagePath)) {
-    $PackagePath = Join-Path $repoRoot $PackagePath
+if (-not [IO.Path]::IsPathRooted($PackagePath)) { $PackagePath = Join-Path $repoRoot $PackagePath }
+$package = Get-Item -LiteralPath $PackagePath -ErrorAction Stop
+if (-not $package.PSIsContainer -and $package.Extension -ine '.zip') {
+    throw 'PackagePath must name a package directory or ZIP file.'
 }
-$packageItem = Get-Item -LiteralPath $PackagePath -ErrorAction Stop
 
-if ([string]::IsNullOrWhiteSpace($InnoCompiler)) {
-    $compilerCommand = Get-Command ISCC.exe -ErrorAction SilentlyContinue
-    if ($compilerCommand) {
-        $InnoCompiler = $compilerCommand.Source
-    } else {
-        $compilerCandidates = @(
-            (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 7\ISCC.exe'),
-            (Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Inno Setup 7\ISCC.exe'),
-            (Join-Path $env:ProgramFiles 'Inno Setup 7\ISCC.exe'),
-            (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe'),
-            (Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Inno Setup 6\ISCC.exe'),
-            (Join-Path $env:ProgramFiles 'Inno Setup 6\ISCC.exe')
-        )
-        $registeredCompilerCandidates = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue |
-            Where-Object { $_.DisplayName -like 'Inno Setup*' -and $_.InstallLocation } |
-            ForEach-Object { Join-Path $_.InstallLocation 'ISCC.exe' }
-        $wingetPackages = Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Packages'
-        $wingetCompilerCandidates = @()
-        if (Test-Path -LiteralPath $wingetPackages -PathType Container) {
-            $wingetCompilerCandidates = Get-ChildItem -LiteralPath $wingetPackages -Directory -Filter 'JRSoftware.InnoSetup.7*' -ErrorAction SilentlyContinue |
-                ForEach-Object { Get-ChildItem -LiteralPath $_.FullName -Filter 'ISCC.exe' -File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1 } |
-                ForEach-Object { $_.FullName }
-        }
-        $InnoCompiler = @($compilerCandidates + $registeredCompilerCandidates + $wingetCompilerCandidates) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
-    }
+$stageRoot = Join-Path $buildRoot ".yeet-setup-stage-$version-$([guid]::NewGuid().ToString('N'))"
+$stagePrefix = [IO.Path]::GetFullPath($buildRoot).TrimEnd('\') + '\'
+$stageFullPath = [IO.Path]::GetFullPath($stageRoot)
+if (-not $stageFullPath.StartsWith($stagePrefix, [StringComparison]::OrdinalIgnoreCase)) {
+    throw 'The temporary package staging path escaped the build folder.'
 }
-if (-not $InnoCompiler -or -not (Test-Path -LiteralPath $InnoCompiler -PathType Leaf)) {
-    throw 'Inno Setup 7 or 6 was not found. Install Inno Setup and rerun this script.'
-}
-$InnoCompiler = (Resolve-Path -LiteralPath $InnoCompiler).Path
+New-Item -ItemType Directory -Path $stageFullPath | Out-Null
 
-$stageDir = $null
 try {
-    if ($packageItem.PSIsContainer) {
-        $payloadDir = $packageItem.FullName
-    } elseif ($packageItem.Extension -ieq '.zip') {
-        $buildPrefix = [IO.Path]::GetFullPath($buildRoot).TrimEnd('\') + '\'
-        $stageDir = [IO.Path]::GetFullPath((Join-Path $buildRoot ".yeet-installer-stage-$version-$([guid]::NewGuid().ToString('N'))"))
-        if (-not $stageDir.StartsWith($buildPrefix, [StringComparison]::OrdinalIgnoreCase)) {
-            throw 'The temporary package extraction path escaped the build folder.'
-        }
-        New-Item -ItemType Directory -Path $stageDir | Out-Null
-        Expand-Archive -LiteralPath $packageItem.FullName -DestinationPath $stageDir -Force
-        $payloadDir = $stageDir
+    if ($package.PSIsContainer) {
+        Get-ChildItem -LiteralPath $package.FullName -Force | Copy-Item -Destination $stageFullPath -Recurse -Force
     } else {
-        throw 'PackagePath must name a package directory or a .zip file.'
+        Expand-Archive -LiteralPath $package.FullName -DestinationPath $stageFullPath -Force
     }
 
-    $setupPath = Join-Path $payloadDir 'yeet-setup.exe'
-    if (Test-Path -LiteralPath $setupPath -PathType Leaf) {
-        $payloadDir = (Get-Item -LiteralPath $setupPath).Directory.FullName
-    } else {
-        $setupFile = Get-ChildItem -LiteralPath $payloadDir -Filter 'yeet-setup.exe' -File -Recurse | Select-Object -First 1
-        if (-not $setupFile) {
-            throw 'The package does not contain yeet-setup.exe.'
-        }
-        $payloadDir = $setupFile.Directory.FullName
-    }
-    foreach ($requiredFile in @('yeet.exe', 'yeet-uninstall.exe', 'yeet-hosts-helper.exe')) {
-        if (-not (Test-Path -LiteralPath (Join-Path $payloadDir $requiredFile) -PathType Leaf)) {
-            throw "The package is missing $requiredFile beside yeet-setup.exe."
+    $phpMyAdminTarget = Join-Path $stageFullPath 'optional\phpmyadmin\5.2.3'
+    $phpMyAdminIndex = Join-Path $phpMyAdminTarget 'index.php'
+    if (-not (Test-Path -LiteralPath $phpMyAdminIndex -PathType Leaf)) {
+        $bundledPath = Join-Path $stageFullPath 'bin\phpmyadmin\5.2.3'
+        if (Test-Path -LiteralPath (Join-Path $bundledPath 'index.php') -PathType Leaf) {
+            New-Item -ItemType Directory -Path $phpMyAdminTarget -Force | Out-Null
+            Get-ChildItem -LiteralPath $bundledPath -Force | Copy-Item -Destination $phpMyAdminTarget -Recurse -Force
+        } else {
+            $phpMyAdminArchive = Join-Path $repoRoot 'resources\packages\phpMyAdmin-5.2.3-all-languages.zip'
+            if (-not (Test-Path -LiteralPath $phpMyAdminArchive -PathType Leaf)) {
+                throw 'The bundled phpMyAdmin 5.2.3 package was not found.'
+            }
+            $phpMyAdminStage = Join-Path $stageFullPath '.phpmyadmin-source'
+            Expand-Archive -LiteralPath $phpMyAdminArchive -DestinationPath $phpMyAdminStage -Force
+            $phpMyAdminSource = Join-Path $phpMyAdminStage 'phpMyAdmin-5.2.3-all-languages'
+            if (-not (Test-Path -LiteralPath (Join-Path $phpMyAdminSource 'index.php') -PathType Leaf)) {
+                throw 'The bundled phpMyAdmin package did not contain index.php.'
+            }
+            New-Item -ItemType Directory -Path $phpMyAdminTarget -Force | Out-Null
+            Get-ChildItem -LiteralPath $phpMyAdminSource -Force | Copy-Item -Destination $phpMyAdminTarget -Recurse -Force
+            Remove-Item -LiteralPath $phpMyAdminStage -Recurse -Force
         }
     }
 
-    # Use a freshly built wizard when repackaging an existing release ZIP.
-    $setupOverride = ''
-    if ($SetupExe) {
-        $setupOverride = (Resolve-Path -LiteralPath $SetupExe).Path
-        if (-not (Test-Path -LiteralPath $setupOverride -PathType Leaf)) {
-            throw 'SetupExe must name the built Yeet wizard executable.'
-        }
+    if (-not (Test-Path -LiteralPath $phpMyAdminIndex -PathType Leaf)) {
+        throw 'The phpMyAdmin setup component could not be staged.'
+    }
+    $legacyPhpMyAdmin = Join-Path $stageFullPath 'bin\phpmyadmin'
+    if (Test-Path -LiteralPath $legacyPhpMyAdmin -PathType Container) {
+        Remove-Item -LiteralPath $legacyPhpMyAdmin -Recurse -Force
     }
 
-    $installerScript = Join-Path $PSScriptRoot 'YeetBootstrapper.iss'
-    $compilerArguments = @(
-        "/DYeetVersion=$version",
-        "/DPayloadDir=$payloadDir",
-        $installerScript
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $payloadZip = Join-Path $buildRoot 'YeetPayload.zip'
+    if (Test-Path -LiteralPath $payloadZip) { Remove-Item -LiteralPath $payloadZip -Force }
+    [System.IO.Compression.ZipFile]::CreateFromDirectory(
+        $stageFullPath,
+        $payloadZip,
+        [System.IO.Compression.CompressionLevel]::Optimal,
+        $false
     )
-    if ($setupOverride) {
-        $compilerArguments = @("/DSetupExe=$setupOverride") + $compilerArguments
-    }
-    & $InnoCompiler /Q @compilerArguments
+
+    $cmakeCachePath = Join-Path $buildRoot 'CMakeCache.txt'
+    $cmakeMatch = [regex]::Match((Get-Content -LiteralPath $cmakeCachePath -Raw), '(?m)^CMAKE_COMMAND:INTERNAL=(.+)$')
+    if (-not $cmakeMatch.Success) { throw 'Configure Yeet with CMake and MSVC before building the installer.' }
+    $cmake = $cmakeMatch.Groups[1].Value.Trim()
+    & $cmake -S $repoRoot -B $buildRoot "-DYEET_SETUP_PAYLOAD=$payloadZip"
+    if ($LASTEXITCODE -ne 0) { throw 'CMake could not configure the embedded installer payload.' }
+
+    $buildLog = Join-Path $buildRoot 'installer-build.log'
+    & $cmake --build $buildRoot --config Release --target yeet_setup -- /verbosity:minimal *> $buildLog
     if ($LASTEXITCODE -ne 0) {
-        throw "Inno Setup compilation failed with exit code $LASTEXITCODE."
+        Get-Content -LiteralPath $buildLog -Tail 80
+        throw "MSVC could not build Yeet Setup. See $buildLog for details."
     }
 
-    $installerPath = Join-Path $buildRoot "installer\Yeet-Setup-v$version-x64.exe"
-    if (-not (Test-Path -LiteralPath $installerPath -PathType Leaf)) {
-        throw 'The compiler completed without creating the expected setup executable.'
-    }
-    Get-Item -LiteralPath $installerPath | Select-Object FullName, Length, LastWriteTime
+    $outputDirectory = Join-Path $buildRoot 'installer'
+    New-Item -ItemType Directory -Path $outputDirectory -Force | Out-Null
+    $outputPath = Join-Path $outputDirectory "Yeet-Setup-v$version-x64.exe"
+    Copy-Item -LiteralPath (Join-Path $buildRoot 'Release\yeet-setup.exe') -Destination $outputPath -Force
+    Get-Item -LiteralPath $outputPath | Select-Object FullName, Length, LastWriteTime
 } finally {
-    if ($stageDir -and (Test-Path -LiteralPath $stageDir -PathType Container)) {
-        $buildPrefix = [IO.Path]::GetFullPath($buildRoot).TrimEnd('\') + '\'
-        $stageFullPath = [IO.Path]::GetFullPath($stageDir)
-        if ($stageFullPath.StartsWith($buildPrefix, [StringComparison]::OrdinalIgnoreCase)) {
-            Remove-Item -LiteralPath $stageFullPath -Recurse -Force
-        }
+    if (Test-Path -LiteralPath $stageFullPath -PathType Container) {
+        Remove-Item -LiteralPath $stageFullPath -Recurse -Force
     }
 }
