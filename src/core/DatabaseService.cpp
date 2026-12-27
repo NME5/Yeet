@@ -1,13 +1,40 @@
 #include "DatabaseService.h"
 namespace yeet {
 bool DatabaseService::initialized(const ServiceConfig& config, std::wstring& message) {
+    const auto directory = std::filesystem::path(config.dataDirectory);
     std::error_code error;
-    std::filesystem::create_directories(config.dataDirectory, error);
+    const bool directoryExists = std::filesystem::exists(directory, error);
     if (error) {
-        message = L"Could not create database data directory: " + config.dataDirectory + L"\n" + win32Error(static_cast<DWORD>(error.value()));
+        message = L"Could not inspect database data directory: " + config.dataDirectory + L"\n" +
+            win32Error(static_cast<DWORD>(error.value()));
         return false;
     }
-    const auto directory = std::filesystem::path(config.dataDirectory);
+    bool incompleteExistingData = false;
+    if (directoryExists && std::filesystem::is_directory(directory, error)) {
+        if (error) {
+            message = L"Could not inspect database data directory: " + config.dataDirectory + L"\n" +
+                win32Error(static_cast<DWORD>(error.value()));
+            return false;
+        }
+        const std::filesystem::directory_iterator first(directory, error);
+        if (error) {
+            message = L"Could not inspect database data directory: " + config.dataDirectory + L"\n" +
+                win32Error(static_cast<DWORD>(error.value()));
+            return false;
+        }
+        incompleteExistingData = first != std::filesystem::directory_iterator{};
+    }
+    if (error) {
+        message = L"Could not inspect database data directory: " + config.dataDirectory + L"\n" +
+            win32Error(static_cast<DWORD>(error.value()));
+        return false;
+    }
+    std::filesystem::create_directories(directory, error);
+    if (error) {
+        message = L"Could not create database data directory: " + config.dataDirectory + L"\n" +
+            win32Error(static_cast<DWORD>(error.value()));
+        return false;
+    }
     bool initialized = false;
     if (config.name == L"postgresql") initialized = std::filesystem::is_regular_file(directory / L"PG_VERSION", error);
     else initialized = std::filesystem::is_directory(directory / L"mysql", error) &&
@@ -18,7 +45,8 @@ bool DatabaseService::initialized(const ServiceConfig& config, std::wstring& mes
     else message = L"MySQL data is not initialized. Run \"" + config.executable +
         L"\" --basedir=\"" + config.workingDirectory + L"\" --initialize-insecure --datadir=\"" +
         config.dataDirectory + L"\" --console first.";
-    if (std::filesystem::exists(directory, error)) message += L"\nThe existing directory is incomplete; review it before initializing.";
+    if (incompleteExistingData)
+        message += L"\nThe existing directory contains data but is incomplete; review it before initializing.";
     return false;
 }
 bool DatabaseService::stop(const ServiceConfig& config, Process& process, std::wstring& message) {
