@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <initializer_list>
 #include <stdexcept>
 
 namespace yeet {
@@ -123,16 +124,50 @@ struct Dashboard::Graphics : GraphicsBase<ID2D1HwndRenderTarget> {
             canvas->PopAxisAlignedClip();
         }
     }
+    void polygon(std::initializer_list<D2D1_POINT_2F> points, Color color) {
+        if (points.size() < 3) return;
+        ComPtr<ID2D1PathGeometry> shape;
+        check(factory->CreatePathGeometry(shape.GetAddressOf()));
+        ComPtr<ID2D1GeometrySink> sink;
+        check(shape->Open(sink.GetAddressOf()));
+        auto point = points.begin();
+        sink->BeginFigure(*point++, D2D1_FIGURE_BEGIN_FILLED);
+        for (; point != points.end(); ++point)
+            sink->AddLine(*point);
+        sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+        check(sink->Close());
+        canvas->FillGeometry(shape.Get(), ink(color));
+    }
+    void sailboat(Box rect) {
+        const float width = rect.right - rect.left, height = rect.bottom - rect.top;
+        if (width < 2 || height < 2) return;
+        const float mastX = rect.left + width * .69f;
+        const float smallMastX = rect.left + width * .34f;
+        const float topY = rect.top + height * .05f;
+        const float smallTopY = rect.top + height * .34f;
+        const float deckY = rect.top + height * .77f;
+        const float hullY = rect.top + height * .91f;
+        polygon({{mastX, topY}, {mastX, deckY}, {rect.left + width * .27f, deckY}}, 0xd8e3f5);
+        polygon({{mastX, topY}, {rect.right - width * .05f, deckY - height * .03f}, {mastX, deckY}}, 0x7185c1);
+        polygon({{smallMastX, smallTopY}, {rect.left + width * .15f, deckY}, {smallMastX, deckY}}, 0xf4a019);
+        polygon({{rect.left + width * .14f, deckY}, {rect.right - width * .08f, deckY},
+                 {rect.right - width * .22f, hullY}, {rect.left + width * .27f, hullY}}, 0x263d68);
+        const float stroke = std::max(.8f, std::min(width, height) * .055f);
+        canvas->DrawLine({mastX, topY}, {mastX, deckY}, ink(0x273b62), stroke);
+        canvas->DrawLine({smallMastX, smallTopY}, {smallMastX, deckY}, ink(0x273b62), stroke);
+        canvas->DrawLine({rect.left + width * .14f, deckY},
+                         {rect.right - width * .08f, deckY}, ink(0x273b62), stroke);
+    }
     void tile(int x, int y, int size, const Item& item) {
         if (item.site) {
             if (item.phpMyAdmin) {
                 fill(box(x, y, size, size), 0x086bdc, size * .22f);
                 const int inset = std::max(3, size / 6);
+                const int headerHeight = std::max(3, size / 7);
                 fill(box(x + inset, y + inset, size - inset * 2, size - inset * 2), 0xffffff, size * .10f);
-                fill(box(x + inset, y + inset, size - inset * 2, std::max(3, size / 7)),
-                     0xdceafc, size * .08f);
-                database(box(x + size * 29 / 100, y + size * 38 / 100,
-                             size * 42 / 100, size * 42 / 100), 0x086bdc);
+                fill(box(x + inset, y + inset, size - inset * 2, headerHeight), 0xdceafc, size * .08f);
+                sailboat(box(x + inset + 2, y + inset + headerHeight + 2,
+                             size - inset * 2 - 4, size - inset * 2 - headerHeight - 4));
             } else {
                 fill(box(x, y + size / 6, size / 2, size / 2), 0x318fe0, size * .09f);
                 fill(box(x, y + size / 4, size, 2 * size / 3), 0x50b3fb, size * .10f);
