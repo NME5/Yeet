@@ -214,8 +214,9 @@ std::filesystem::path extractEmbeddedPackage() {
     }
     const auto powershell = std::filesystem::path(system).parent_path() /
         L"WindowsPowerShell" / L"v1.0" / L"powershell.exe";
-    const auto command = L"$ErrorActionPreference='Stop'; Expand-Archive -LiteralPath '" +
-        escapePowerShell(archive.native()) + L"' -DestinationPath '" + escapePowerShell(folder.native()) + L"' -Force";
+    const auto command = L"$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.IO.Compression.FileSystem; "
+        L"[System.IO.Compression.ZipFile]::ExtractToDirectory('" + escapePowerShell(archive.native()) +
+        L"','" + escapePowerShell(folder.native()) + L"')";
     const auto encoded = encodePowerShell(command);
     std::wstring commandLine = L"\"" + powershell.native() + L"\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " + encoded;
     STARTUPINFOW startup{sizeof(startup)};
