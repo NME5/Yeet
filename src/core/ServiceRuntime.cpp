@@ -365,8 +365,6 @@ ServiceResult ServiceRuntime::executeDatabase(Operation operation) {
         if (!clearService(state.get(), error)) return failure(L"Could not clear database state.", error);
         if (operation == Operation::Stop) return {0, running ? config_.name + L" stopped gracefully." : config_.name + L" is already stopped."};
     }
-    std::wstring initializedMessage;
-    if (!DatabaseService::initialized(config_, initializedMessage)) return {1, std::move(initializedMessage)};
     const auto port = PortChecker::check(config_.port);
     if (port.state == PortState::InUse) {
         std::wstring message = config_.name + L" port " + std::to_wstring(config_.port) + L" is already in use";
@@ -377,6 +375,9 @@ ServiceResult ServiceRuntime::executeDatabase(Operation operation) {
     if (!job_) return failure(L"Could not create the database job object.", GetLastError());
     if (crashCleanupRequired_ && !crashCleanupEnabled_)
         return {1, L"Could not enable tray crash cleanup for the database Job Object; service was not started."};
+    std::wstring initializedMessage;
+    if (!DatabaseService::ensureInitialized(config_, initializedMessage, job_.get()))
+        return {1, std::move(initializedMessage)};
     const auto logDirectory = std::filesystem::path(config_.workingDirectory) / L"logs";
     const auto stdoutLog = (logDirectory / (L"yeet-" + config_.name + L"-stdout.log")).wstring();
     const auto stderrLog = (logDirectory / (L"yeet-" + config_.name + L"-stderr.log")).wstring();

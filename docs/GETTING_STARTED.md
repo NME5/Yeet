@@ -54,24 +54,15 @@ Yeet writes generated site files to `config\generated\sites`. In the dashboard's
 
 phpMyAdmin is an optional setup component. The installer places version 5.2.3 in `www\phpmyadmin` and creates cookie-auth configuration. After Nginx is configured to serve Yeet's `www` folder and Nginx, PHP, and MySQL are running, open `http://localhost:8080/phpmyadmin`.
 
-Sign in with a MySQL account you created. Yeet does not create database users or passwords. The generated phpMyAdmin configuration reads the MySQL port from `yeet.ini`; if you change that port later, update `www\phpmyadmin\config.inc.php` as well.
+The first MySQL start creates a local `root` account without a password. Sign in as root with a blank password for local development, or set a root password/create an application account. The generated phpMyAdmin configuration reads the MySQL port from `yeet.ini`; if you change that port later, update `www\phpmyadmin\config.inc.php` as well.
 
-## Initialize MySQL
+## MySQL first start
 
-Yeet does not initialize database files automatically. Unpack MySQL under `bin\mysql\<version>` and run this once from the Yeet folder. Update the version if your folder name differs:
+Yeet initializes MySQL automatically the first time you start it, provided its data folder is new or empty. It creates the system tables under `data\mysql\<version>` and then starts the server. You can use the dashboard or run `yeet start mysql`.
 
-```powershell
-$version = '9.7.4.1'
-$root = (Get-Location).Path
-New-Item -ItemType Directory -Force ".\data\mysql\$version" | Out-Null
-& ".\bin\mysql\$version\bin\mysqld.exe" `
-  "--basedir=$root\bin\mysql\$version" `
-  --initialize-insecure `
-  "--datadir=$root\data\mysql\$version" `
-  --console
-```
+The first-run initializer uses MySQL's `--initialize-insecure` option. Yeet binds MySQL to `127.0.0.1`. Set a root password or create an application account before making the database available beyond your local machine.
 
-This creates the local `root` account without a password. Set a password for `root` or create a separate application account before using it. Yeet binds local database services to loopback. MariaDB and PostgreSQL also require manual initialization with their own tools.
+Yeet will not initialize a non-empty incomplete data folder because that could overwrite or conflict with existing data. Back up and review that folder before you retry. MariaDB and PostgreSQL still need their own one-time initialization tools.
 
 ## Configuration
 

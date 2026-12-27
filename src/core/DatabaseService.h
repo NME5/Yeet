@@ -4,7 +4,7 @@
 namespace yeet {
 class DatabaseService {
 public:
-    static bool initialized(const ServiceConfig& config, std::wstring& message);
+    static bool ensureInitialized(const ServiceConfig& config, std::wstring& message, HANDLE job);
     static bool stop(const ServiceConfig& config, Process& process, std::wstring& message);
 };
 }

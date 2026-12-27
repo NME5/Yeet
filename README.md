@@ -29,7 +29,7 @@ yeet start php
 yeet start mysql
 ```
 
-See the [setup guide](docs/GETTING_STARTED.md) for runtime layout, Nginx, phpMyAdmin, and database initialization.
+See the [setup guide](docs/GETTING_STARTED.md) for runtime layout, Nginx, phpMyAdmin, and database setup.
 
 ## What Yeet does
 
