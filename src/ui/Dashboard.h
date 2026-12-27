@@ -52,6 +52,7 @@ class Dashboard {
         Open,
         Reveal,
         Scroll,
+        LogScroll,
         Report
     };
     struct Target {
@@ -77,6 +78,7 @@ class Dashboard {
     void navigate(Page page, bool remember = true);
     void select(int row);
     void scroll(int first);
+    void scrollLogs(int first);
     Target hit(POINT point) const;
     void activate(Target target);
     void menu(int row, POINT screen);
@@ -105,6 +107,7 @@ class Dashboard {
     std::wstring selected_, query_, message_, report_;
     Target hover_, pressed_;
     int first_ = 0, wheel_ = 0, dragOffset_ = 0;
+    int logFirst_ = 0, logWheel_ = 0, logDragOffset_ = 0;
     bool busy_ = false;
     std::wstring busyService_, progress_;
     std::thread operationThread_;
