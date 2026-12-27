@@ -21,7 +21,7 @@ constexpr wchar_t className[] = L"Yeet.DashboardWindow";
 constexpr UINT finished = WM_APP + 21;
 constexpr UINT_PTR spinner = 1, activityTimer = 2;
 constexpr int side = 184, bar = 58, footer = 32, rowHeight = 46;
-constexpr int activityHeight = 142, activityLines = 5;
+constexpr int activityHeight = 142, activityLines = 4;
 constexpr const wchar_t* pages[] = {L"Services", L"Sites", L"Databases", L"Settings"};
 constexpr const wchar_t* symbols[] = {L"\uE950", L"\uE774", L"\uEEDA", L"\uE713"};
 constexpr const wchar_t* locations[] = {L"www", L"config", L"logs"};
