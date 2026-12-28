@@ -20,9 +20,9 @@ using std::wstring;
 using std::wstring_view;
 constexpr wchar_t className[] = L"Yeet.DashboardWindow";
 constexpr UINT finished = WM_APP + 21;
-constexpr UINT_PTR spinner = 1, activityTimer = 2;
+constexpr UINT_PTR spinner = 1, activityTimer = 2, logScrollTimer = 3;
 constexpr int side = 184, bar = 58, footer = 32, rowHeight = 46;
-constexpr int activityHeight = 142, activityLines = 4;
+constexpr int activityLines = 4;
 constexpr const wchar_t* pages[] = {L"Services", L"Sites", L"Databases", L"Settings"};
 constexpr const wchar_t* symbols[] = {L"\uE950", L"\uE774", L"\uEEDA", L"\uE713"};
 constexpr const wchar_t* locations[] = {L"www", L"config", L"logs"};
@@ -204,7 +204,7 @@ struct Dashboard::View {
     std::vector<Area> areas;
     int width = 0, height = 0, top = 0, capacity = 1, thumbY = 0, travel = 0, logTop = 0;
     Box search{}, logTrack{};
-    int logThumbY = 0, logThumbHeight = 0, logTravel = 0;
+    int logThumbY = 0, logThumbHeight = 0, logTravel = 0, logVisibleLines = activityLines;
     bool details = false;
     int end = 0;
 };
@@ -316,7 +316,20 @@ void Dashboard::resize() {
     v.details = inspector_ && v.width >= 966 && page_ != Page::Settings && v.height >= 526;
     v.end = v.width - (v.details ? 236 : 0);
     v.top = bar + 64 + 32;
-    v.logTop = page_ == Page::Services ? v.height - footer - activityHeight : v.height - footer;
+    if (page_ == Page::Services) {
+        constexpr int minimumLogHeight = 96;
+        constexpr int minimumServiceHeight = rowHeight + 70;
+        const int maximumLogHeight = std::max(minimumLogHeight,
+            v.height - footer - v.top - minimumServiceHeight);
+        activityHeight_ = std::clamp(activityHeight_, minimumLogHeight, maximumLogHeight);
+        v.logTop = v.height - footer - activityHeight_;
+        v.logVisibleLines = std::max(1, (activityHeight_ - 46) / 20);
+        const int maximumLogFirst = std::max(0, int(logLines_.size()) - v.logVisibleLines);
+        logFirst_ = std::clamp(logFirst_, 0, maximumLogFirst);
+        logScrollPosition_ = std::clamp(logScrollPosition_, 0.0f, float(maximumLogFirst));
+    } else {
+        v.logTop = v.height - footer;
+    }
     v.capacity = std::max(1, (v.logTop - v.top - 5) / rowHeight);
     first_ = std::clamp(first_, 0, std::max(0, int(filtered_.size()) - v.capacity));
     v.areas.clear();
@@ -371,7 +384,9 @@ void Dashboard::refresh() {
         item.name = item.phpMyAdmin ? L"phpMyAdmin" : s.name;
         item.type = item.phpMyAdmin ? L"Database manager" :
             s.documentRoot == s.directory ? L"Project" : L"Public folder";
-        item.address = s.domain + L":" + to_wstring(settings_.httpPort);
+        item.address = item.phpMyAdmin
+            ? L"localhost:" + to_wstring(settings_.httpPort) + L"/phpmyadmin"
+            : s.domain + L":" + to_wstring(settings_.httpPort);
         item.directory = s.directory;
         items_.push_back(std::move(item));
     }
@@ -382,11 +397,20 @@ void Dashboard::refreshLogs() {
     auto lines = recentLogLines(64);
     if (lines == logLines_)
         return;
-    const int previousMaximum = std::max(0, int(logLines_.size()) - activityLines);
+    const int visibleLines = view_ ? view_->logVisibleLines : activityLines;
+    const int previousMaximum = std::max(0, int(logLines_.size()) - visibleLines);
     const bool followedTail = logFirst_ >= previousMaximum;
     logLines_ = std::move(lines);
-    const int maximum = std::max(0, int(logLines_.size()) - activityLines);
+    const int maximum = std::max(0, int(logLines_.size()) - visibleLines);
     logFirst_ = followedTail ? maximum : std::clamp(logFirst_, 0, maximum);
+    if (followedTail) {
+        logScrollPosition_ = float(logFirst_);
+        if (window_) KillTimer(window_, logScrollTimer);
+    } else {
+        logScrollPosition_ = std::clamp(logScrollPosition_, 0.0f, float(maximum));
+        if (window_ && std::abs(logScrollPosition_ - float(logFirst_)) > .025f)
+            SetTimer(window_, logScrollTimer, 16, nullptr);
+    }
     invalidate();
 }
 
@@ -414,11 +438,18 @@ void Dashboard::scroll(int first) {
     first_ = std::clamp(first, 0, std::max(0, int(filtered_.size()) - view_->capacity));
     invalidate();
 }
-void Dashboard::scrollLogs(int first) {
-    const int maximum = std::max(0, int(logLines_.size()) - activityLines);
+void Dashboard::scrollLogs(int first, bool animated) {
+    const int visibleLines = view_ ? view_->logVisibleLines : activityLines;
+    const int maximum = std::max(0, int(logLines_.size()) - visibleLines);
     const int next = std::clamp(first, 0, maximum);
     if (next != logFirst_) {
         logFirst_ = next;
+        if (animated && window_)
+            SetTimer(window_, logScrollTimer, 16, nullptr);
+        else {
+            logScrollPosition_ = float(logFirst_);
+            if (window_) KillTimer(window_, logScrollTimer);
+        }
         invalidate();
     }
 }
@@ -493,6 +524,22 @@ void Dashboard::paint() {
         }
         g.center(b, glyph, !enabled ? p.line : active ? p.accent : p.ink, glyphFont);
     };
+    auto directionTool = [&](Box b, Target t, bool pointsLeft, bool enabled) {
+        if (enabled) {
+            area(b, t);
+            if (hover_ == t)
+                g.fill(b, p.hover, 6);
+        }
+        const float centerX = (b.left + b.right) * .5f;
+        const float centerY = (b.top + b.bottom) * .5f;
+        const float tipX = centerX + (pointsLeft ? -5.0f : 5.0f);
+        const float wingX = centerX + (pointsLeft ? -1.0f : 1.0f);
+        const float tailX = centerX + (pointsLeft ? 6.0f : -6.0f);
+        ID2D1Brush* color = g.ink(enabled ? p.ink : p.muted);
+        g.canvas->DrawLine(D2D1::Point2F(tailX, centerY), D2D1::Point2F(tipX, centerY), color, 2.1f);
+        g.canvas->DrawLine(D2D1::Point2F(wingX, centerY - 5.0f), D2D1::Point2F(tipX, centerY), color, 2.1f);
+        g.canvas->DrawLine(D2D1::Point2F(wingX, centerY + 5.0f), D2D1::Point2F(tipX, centerY), color, 2.1f);
+    };
     auto button = [&](Box b, Target t, wstring_view s, bool primary = false, bool enabled = true,
                       bool loading = false) {
         if (enabled)
@@ -536,8 +583,8 @@ void Dashboard::paint() {
 
     g.fill(box(side, 0, w - side, bar), p.panel);
     rule(side, bar - 1, w - side);
-    tool(box(side + 10, 14, 28, 30), {Action::Back}, L"\uE76B", !back_.empty());
-    tool(box(side + 39, 14, 28, 30), {Action::Forward}, L"\uE76C", !forward_.empty());
+    directionTool(box(side + 10, 14, 28, 30), {Action::Back}, true, !back_.empty());
+    directionTool(box(side + 39, 14, 28, 30), {Action::Forward}, false, !forward_.empty());
     g.label(box(side + 81, 0, 143, bar), pages[int(page_)], p.ink, title);
     const int sx = settings ? w - 82 : int(v.search.left);
     tool(box(sx - 78, 14, 32, 30), {Action::Refresh}, L"\uE72C", !busy_);
@@ -681,34 +728,46 @@ void Dashboard::paint() {
         }
 
         if (page_ == Page::Services) {
+            const Target splitter{Action::ResizeLog};
+            area(box(side, v.logTop - 5, right - side, 10), splitter);
             const int logHeight = h - footer - v.logTop;
-            g.fill(box(left, v.logTop, usable, logHeight), p.panel, 8);
-            g.fill(box(left, v.logTop, usable, 1), p.line);
+            g.fill(box(side, v.logTop, right - side, logHeight), p.panel, 8);
+            g.fill(box(side, v.logTop, right - side, 1), p.line);
             g.label(box(left + 12, v.logTop + 5, usable - 130, 28), L"Activity log", p.ink, medium);
             button(box(edge - 104, v.logTop + 5, 104, 28), {Action::Folder, 2}, L"Open logs");
             if (logLines_.empty()) {
                 g.label(box(left + 12, v.logTop + 35, usable - 24, 22),
                         L"No service activity yet.", p.muted, captionFont);
             } else {
-                const int visible = std::min(activityLines, int(logLines_.size()) - logFirst_);
-                const int lineWidth = usable - (logLines_.size() > activityLines ? 40 : 24);
+                const int maximum = std::max(0, int(logLines_.size()) - v.logVisibleLines);
+                const float scrollPosition = std::clamp(logScrollPosition_, 0.0f, float(maximum));
+                const int firstLine = static_cast<int>(scrollPosition);
+                const float offsetY = (scrollPosition - float(firstLine)) * 20.0f;
+                const int visible = std::min(v.logVisibleLines + 1, int(logLines_.size()) - firstLine);
+                const int lineWidth = usable - (logLines_.size() > v.logVisibleLines ? 40 : 24);
+                const Box textArea = box(left + 12, v.logTop + 34, lineWidth,
+                    h - footer - 8 - (v.logTop + 34));
+                g.canvas->PushAxisAlignedClip(textArea, D2D1_ANTIALIAS_MODE_ALIASED);
                 for (int i = 0; i < visible; ++i) {
-                    const auto& line = logLines_[logFirst_ + i];
+                    const auto& line = logLines_[firstLine + i];
                     const Color color = line.find(L"[ERROR]") != wstring::npos ? p.red
                                       : line.find(L"[WARN]") != wstring::npos ? p.accent
                                       : line.find(L"[OK]") != wstring::npos ? p.green
                                                                             : p.muted;
-                    g.label(box(left + 12, v.logTop + 34 + i * 20, lineWidth, 20),
+                    g.label(box(left + 12, int(float(v.logTop + 34 + i * 20) - offsetY), lineWidth, 20),
                             line, color, captionFont);
                 }
+                g.canvas->PopAxisAlignedClip();
             }
-            if (logLines_.size() > activityLines) {
+            if (logLines_.size() > v.logVisibleLines) {
                 const int trackTop = v.logTop + 35;
                 const int trackHeight = h - footer - 8 - trackTop;
-                const int maximum = int(logLines_.size()) - activityLines;
-                v.logThumbHeight = std::max(18, trackHeight * activityLines / int(logLines_.size()));
+                const int maximum = int(logLines_.size()) - v.logVisibleLines;
+                v.logThumbHeight = std::max(18, trackHeight * v.logVisibleLines / int(logLines_.size()));
                 v.logTravel = trackHeight - v.logThumbHeight;
-                v.logThumbY = trackTop + (maximum > 0 ? logFirst_ * v.logTravel / maximum : 0);
+                const float scrollPosition = std::clamp(logScrollPosition_, 0.0f, float(maximum));
+                v.logThumbY = trackTop + (maximum > 0
+                    ? static_cast<int>(scrollPosition * float(v.logTravel) / float(maximum)) : 0);
                 v.logTrack = box(edge - 9, trackTop, 5, trackHeight);
                 g.fill(v.logTrack, p.line, 2.5f);
                 const Box thumb = box(edge - 9, v.logThumbY, 5, v.logThumbHeight);
@@ -1154,6 +1213,15 @@ LRESULT Dashboard::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 invalidate();
         } else if (wp == activityTimer) {
             refreshLogs();
+        } else if (wp == logScrollTimer) {
+            const float distance = float(logFirst_) - logScrollPosition_;
+            if (std::abs(distance) < .025f) {
+                logScrollPosition_ = float(logFirst_);
+                KillTimer(hwnd, logScrollTimer);
+            } else {
+                logScrollPosition_ += distance * .32f;
+            }
+            invalidate();
         }
         return 0;
     case finished:
@@ -1166,7 +1234,7 @@ LRESULT Dashboard::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (page_ == Page::Services && cursor.y >= view_->logTop && cursor.y < view_->height - footer &&
             cursor.x >= side && cursor.x < view_->end) {
             logWheel_ += GET_WHEEL_DELTA_WPARAM(wp);
-            scrollLogs(logFirst_ - 3 * (logWheel_ / WHEEL_DELTA));
+            scrollLogs(logFirst_ - 3 * (logWheel_ / WHEEL_DELTA), true);
             logWheel_ %= WHEEL_DELTA;
         } else {
             wheel_ += GET_WHEEL_DELTA_WPARAM(wp);
@@ -1177,6 +1245,20 @@ LRESULT Dashboard::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_MOUSEMOVE: {
         point = logical(point);
+        if (pressed_.action == Action::ResizeLog) {
+            SetCursor(LoadCursorW(nullptr, IDC_SIZENS));
+            constexpr int minimumLogHeight = 96;
+            constexpr int minimumServiceHeight = rowHeight + 70;
+            const int maximumLogHeight = std::max(minimumLogHeight,
+                view_->height - footer - view_->top - minimumServiceHeight);
+            const int nextHeight = std::clamp(view_->height - footer - int(point.y),
+                minimumLogHeight, maximumLogHeight);
+            if (nextHeight != activityHeight_) {
+                activityHeight_ = nextHeight;
+                resize();
+            }
+            return 0;
+        }
         if (pressed_.action == Action::Scroll && view_->travel > 0) {
             const int distance = point.y - view_->top - 4 - dragOffset_;
             scroll(MulDiv(distance, int(filtered_.size()) - view_->capacity, view_->travel));
@@ -1185,11 +1267,12 @@ LRESULT Dashboard::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (pressed_.action == Action::LogScroll && view_->logTravel > 0) {
             const int distance = std::clamp<int>(int(point.y) - int(view_->logTrack.top) - logDragOffset_,
                                             0, view_->logTravel);
-            const int maximum = std::max(0, int(logLines_.size()) - activityLines);
+            const int maximum = std::max(0, int(logLines_.size()) - view_->logVisibleLines);
             scrollLogs(MulDiv(distance, maximum, view_->logTravel));
             return 0;
         }
         const auto next = hit(point);
+        SetCursor(LoadCursorW(nullptr, next.action == Action::ResizeLog ? IDC_SIZENS : IDC_ARROW));
         if (next != hover_) {
             hover_ = next;
             TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd, 0};
@@ -1208,8 +1291,11 @@ LRESULT Dashboard::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         pressed_ = hit(point);
         if (pressed_.action == Action::Scroll)
             dragOffset_ = point.y - view_->thumbY;
-        if (pressed_.action == Action::LogScroll)
+        if (pressed_.action == Action::LogScroll) {
             logDragOffset_ = point.y - view_->logThumbY;
+            logScrollPosition_ = float(logFirst_);
+            KillTimer(hwnd, logScrollTimer);
+        }
         if (pressed_.action != Action::None)
             SetCapture(hwnd);
         return 0;

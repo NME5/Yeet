@@ -13,11 +13,7 @@ constexpr UINT trayMessage = WM_APP + 1;
 constexpr UINT openDashboardMessage = WM_APP + 4;
 constexpr UINT siteChangedMessage = WM_APP + 2;
 constexpr UINT serviceExitMessage = WM_APP + 3;
-constexpr UINT startCommand = 1001;
-constexpr UINT stopCommand = 1002;
-constexpr UINT statusCommand = 1003;
 constexpr UINT exitCommand = 1004;
-constexpr UINT restartCommand = 1005;
 constexpr UINT openWwwCommand = 1006;
 constexpr UINT updateHostsCommand = 1007;
 constexpr UINT quickSiteCommand = 2000;
@@ -32,6 +28,14 @@ constexpr UINT openDashboardCommand = 1012;
 void reportError(HWND window, const wchar_t* operation, DWORD code) {
     const std::wstring text = std::wstring(operation) + L"\n\n" + win32Error(code);
     MessageBoxW(window, text.c_str(), L"Yeet", MB_OK | MB_ICONERROR);
+}
+
+bool isPhpMyAdminSite(const ProjectSite& site) {
+    const auto name = site.directory.filename().wstring();
+    std::error_code error;
+    return name.size() == 10 &&
+        CompareStringOrdinal(name.data(), static_cast<int>(name.size()), L"phpmyadmin", 10, TRUE) == CSTR_EQUAL &&
+        std::filesystem::is_regular_file(site.directory / L"index.php", error);
 }
 } // namespace
 
@@ -170,30 +174,22 @@ void Tray::showMenu(HWND window) {
         services_.settings().fastcgiPort, services_.settings().tld);
     UniqueMenu quickSites(CreatePopupMenu());
     if (quickSites && sites.empty()) AppendMenuW(quickSites.get(), MF_STRING | MF_GRAYED, 0, L"No project folders detected");
-    for (size_t index = 0; quickSites && index < sites.size() && index < 500; ++index)
-        AppendMenuW(quickSites.get(), MF_STRING, quickSiteCommand + static_cast<UINT>(index), sites[index].domain.c_str());
+    for (size_t index = 0; quickSites && index < sites.size() && index < 500; ++index) {
+        const auto label = isPhpMyAdminSite(sites[index]) ? std::wstring(L"phpMyAdmin") : sites[index].domain;
+        AppendMenuW(quickSites.get(), MF_STRING, quickSiteCommand + static_cast<UINT>(index), label.c_str());
+    }
     struct Action { UINT id; Operation operation; std::wstring service; };
     std::vector<Action> actions;
-    UniqueMenu serviceMenu(CreatePopupMenu());
+    UniqueMenu servicesMenu(CreatePopupMenu());
     UINT nextAction = serviceActionCommand;
-    for (const auto& name : services_.serviceNames()) {
-        const auto status = services_.command(Operation::Status, name);
-        const bool running = status.message.find(L" PID ") != std::wstring::npos;
-        AppendMenuW(serviceMenu.get(), MF_STRING | MF_GRAYED | (running ? MF_CHECKED : MF_UNCHECKED), 0,
-            (name + (running ? L"  ✓ running" : L"  stopped")).c_str());
-        for (const auto [operation, label] : {std::pair{Operation::Start,L"Start"}, {Operation::Stop,L"Stop"},
-            {Operation::Restart,L"Restart"}, {Operation::Status,L"Status"}}) {
-            const UINT id = nextAction++;
-            AppendMenuW(serviceMenu.get(), MF_STRING, id, (std::wstring(label) + L" " + name).c_str());
-            actions.push_back({id, operation, name});
-        }
-        AppendMenuW(serviceMenu.get(), MF_SEPARATOR, 0, nullptr);
-    }
+    struct ServiceMenu { const wchar_t* key; const wchar_t* label; const wchar_t* emptyVersions; };
+    constexpr ServiceMenu serviceMenus[] = {
+        {L"nginx", L"Nginx", L"No Nginx runtime found"},
+        {L"php", L"PHP", L"No PHP runtime found"},
+        {L"mysql", L"MySQL", L"No MySQL runtime found"},
+    };
     struct VersionChoice { UINT id; std::wstring service, version; };
     std::vector<VersionChoice> versions;
-    UniqueMenu phpVersionMenu(CreatePopupMenu());
-    UniqueMenu databaseVersionMenu(CreatePopupMenu());
-    UniqueMenu nginxVersionMenu(CreatePopupMenu());
     UINT nextVersion = versionActionCommand;
     const auto appendVersions = [&](HMENU target, const std::vector<const wchar_t*>& names, const wchar_t* emptyLabel) {
         bool found = false;
@@ -207,16 +203,47 @@ void Tray::showMenu(HWND window) {
                 const auto active = services_.settings().activeVersions.find(name);
                 const bool selected = active != services_.settings().activeVersions.end() && active->second == version.version;
                 const UINT id = nextVersion++;
-                const std::wstring label = version.version == L"default" ? std::wstring(name) + L" (flat install)" : std::wstring(name) + L" " + version.version;
+                const std::wstring label = version.version == L"default" ? L"default (flat install)" : version.version;
                 AppendMenuW(target, MF_STRING | (selected ? MF_CHECKED : MF_UNCHECKED), id, label.c_str());
                 versions.push_back({id, name, version.version});
             }
         }
         if (!found) AppendMenuW(target, MF_STRING | MF_GRAYED, 0, emptyLabel);
     };
-    appendVersions(phpVersionMenu.get(), {L"php"}, L"No PHP runtime found");
-    appendVersions(databaseVersionMenu.get(), {L"mysql", L"mariadb", L"postgresql"}, L"No database runtimes found");
-    appendVersions(nginxVersionMenu.get(), {L"nginx"}, L"No Nginx runtime found");
+    if (!servicesMenu) {
+        reportError(window, L"Could not create the Yeet services menu.", GetLastError());
+        return;
+    }
+    for (const auto& service : serviceMenus) {
+        UniqueMenu submenu(CreatePopupMenu());
+        UniqueMenu versionMenu(CreatePopupMenu());
+        if (!submenu || !versionMenu) {
+            reportError(window, L"Could not create a Yeet service submenu.", GetLastError());
+            return;
+        }
+        for (const auto [operation, label] : {std::pair{Operation::Start, L"Start"},
+                                              {Operation::Stop, L"Stop"},
+                                              {Operation::Status, L"Status"}}) {
+            const UINT id = nextAction++;
+            if (!AppendMenuW(submenu.get(), MF_STRING, id, label)) {
+                reportError(window, L"Could not add a Yeet service action.", GetLastError());
+                return;
+            }
+            actions.push_back({id, operation, service.key});
+        }
+        AppendMenuW(submenu.get(), MF_SEPARATOR, 0, nullptr);
+        appendVersions(versionMenu.get(), {service.key}, service.emptyVersions);
+        if (!AppendMenuW(submenu.get(), MF_POPUP, reinterpret_cast<UINT_PTR>(versionMenu.get()), L"Version")) {
+            reportError(window, L"Could not add a Yeet service version menu.", GetLastError());
+            return;
+        }
+        versionMenu.release();
+        if (!AppendMenuW(servicesMenu.get(), MF_POPUP, reinterpret_cast<UINT_PTR>(submenu.get()), service.label)) {
+            reportError(window, L"Could not add a Yeet service submenu.", GetLastError());
+            return;
+        }
+        submenu.release();
+    }
     UniqueMenu toolsMenu(CreatePopupMenu());
     AppendMenuW(toolsMenu.get(), MF_STRING, rescanCommand, L"Rescan runtimes and www");
     const auto hostsLabel = L"Update ." + services_.settings().tld + L" Hosts (Administrator)";
@@ -226,15 +253,8 @@ void Tray::showMenu(HWND window) {
     AppendMenuW(toolsMenu.get(), MF_STRING, openLogsCommand, L"Open Logs Folder");
     if (!menu ||
         !AppendMenuW(menu.get(), MF_STRING, openDashboardCommand, L"Open Yeet") ||
-        !AppendMenuW(menu.get(), MF_STRING, startCommand, L"Start Services") ||
-        !AppendMenuW(menu.get(), MF_STRING, stopCommand, L"Stop Services") ||
-        !AppendMenuW(menu.get(), MF_STRING, restartCommand, L"Restart Services") ||
-        !AppendMenuW(menu.get(), MF_STRING, statusCommand, L"Status") ||
         !AppendMenuW(menu.get(), MF_STRING, openWwwCommand, L"Open www Folder") ||
-        !AppendMenuW(menu.get(), MF_POPUP, reinterpret_cast<UINT_PTR>(serviceMenu.get()), L"Individual Services") ||
-        !AppendMenuW(menu.get(), MF_POPUP, reinterpret_cast<UINT_PTR>(phpVersionMenu.get()), L"PHP Version") ||
-        !AppendMenuW(menu.get(), MF_POPUP, reinterpret_cast<UINT_PTR>(databaseVersionMenu.get()), L"Database") ||
-        !AppendMenuW(menu.get(), MF_POPUP, reinterpret_cast<UINT_PTR>(nginxVersionMenu.get()), L"Nginx Version") ||
+        !AppendMenuW(menu.get(), MF_POPUP, reinterpret_cast<UINT_PTR>(servicesMenu.get()), L"Services") ||
         !AppendMenuW(menu.get(), MF_POPUP, reinterpret_cast<UINT_PTR>(toolsMenu.get()), L"Tools") ||
         !AppendMenuW(menu.get(), MF_POPUP, reinterpret_cast<UINT_PTR>(quickSites.get()), L"Quick Sites") ||
         !AppendMenuW(menu.get(), MF_SEPARATOR, 0, nullptr) ||
@@ -242,10 +262,7 @@ void Tray::showMenu(HWND window) {
         reportError(window, L"Could not create the Yeet menu.", GetLastError());
         return;
     }
-    serviceMenu.release();
-    phpVersionMenu.release();
-    databaseVersionMenu.release();
-    nginxVersionMenu.release();
+    servicesMenu.release();
     toolsMenu.release();
     quickSites.release();
     POINT position{};
@@ -262,10 +279,6 @@ void Tray::showMenu(HWND window) {
     case openDashboardCommand:
         if (!dashboard_.show()) reportError(window, L"Could not open the Yeet dashboard.", GetLastError());
         break;
-    case startCommand: showResult(window, services_.startAll()); dashboard_.refresh(); break;
-    case stopCommand: showResult(window, services_.stopAll()); dashboard_.refresh(); break;
-    case restartCommand: showResult(window, services_.restartAll()); dashboard_.refresh(); break;
-    case statusCommand: showResult(window, services_.status()); break;
     case openWwwCommand: {
         wchar_t currentModule[32768]{};
         const DWORD length = GetModuleFileNameW(nullptr, currentModule, static_cast<DWORD>(std::size(currentModule)));
@@ -328,7 +341,9 @@ void Tray::showMenu(HWND window) {
     }
     if (command >= quickSiteCommand && command < quickSiteCommand + sites.size()) {
         const auto& site = sites[command - quickSiteCommand];
-        const auto url = L"http://" + site.domain + L":" + std::to_wstring(services_.settings().httpPort) + L"/";
+        const auto url = isPhpMyAdminSite(site)
+            ? L"http://localhost:" + std::to_wstring(services_.settings().httpPort) + L"/phpmyadmin/"
+            : L"http://" + site.domain + L":" + std::to_wstring(services_.settings().httpPort) + L"/";
         if (reinterpret_cast<INT_PTR>(ShellExecuteW(window, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) <= 32)
             MessageBoxW(window, L"Could not open the local project URL.", L"Yeet", MB_OK | MB_ICONWARNING);
     }
