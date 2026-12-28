@@ -64,11 +64,21 @@ try {
     if (-not (Test-Path -LiteralPath $phpMyAdminIndex -PathType Leaf)) {
         throw 'The phpMyAdmin setup component could not be staged.'
     }
+    $bundledSetup = Join-Path $stageFullPath 'yeet-setup.exe'
+    if (Test-Path -LiteralPath $bundledSetup -PathType Leaf) {
+        Remove-Item -LiteralPath $bundledSetup -Force
+    }
     $legacyPhpMyAdmin = Join-Path $stageFullPath 'bin\phpmyadmin'
     if (Test-Path -LiteralPath $legacyPhpMyAdmin -PathType Container) {
         Remove-Item -LiteralPath $legacyPhpMyAdmin -Recurse -Force
     }
 
+    $runtimeBin = Join-Path $stageFullPath 'bin'
+    if (Test-Path -LiteralPath $runtimeBin -PathType Container) {
+        Get-ChildItem -LiteralPath $runtimeBin -File -Recurse |
+            Where-Object { $_.Extension -in @('.pdb', '.lib', '.exp', '.ilk') } |
+            Remove-Item -Force
+    }
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $payloadZip = Join-Path $buildRoot 'YeetPayload.zip'
     if (Test-Path -LiteralPath $payloadZip) { Remove-Item -LiteralPath $payloadZip -Force }
@@ -87,7 +97,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'CMake could not configure the embedded installer payload.' }
 
     $buildLog = Join-Path $buildRoot 'installer-build.log'
-    & $cmake --build $buildRoot --config Release --target yeet_setup -- /verbosity:minimal *> $buildLog
+    & $cmake --build $buildRoot --config Release --target yeet_setup -- /verbosity:minimal /p:BuildProjectReferences=false *> $buildLog
     if ($LASTEXITCODE -ne 0) {
         Get-Content -LiteralPath $buildLog -Tail 80
         throw "MSVC could not build Yeet Setup. See $buildLog for details."

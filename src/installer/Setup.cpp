@@ -495,12 +495,182 @@ void configurePhpMyAdmin(const std::filesystem::path& root) {
     const UINT port = GetPrivateProfileIntW(L"ports", L"mysql", 3306, (root / L"yeet.ini").c_str());
     std::ofstream config(path, std::ios::binary | std::ios::trunc);
     if (!config) fail(L"Could not configure phpMyAdmin.");
-    config << "<?php\n$cfg['blowfish_secret'] = '";
+    config << "<?php\n// Yeet managed local phpMyAdmin login.\n$cfg['blowfish_secret'] = '";
     for (const wchar_t ch : secret) config.put(static_cast<char>(ch));
-    config << "';\n$i = 0;\n$i++;\n$cfg['Servers'][$i]['auth_type'] = 'cookie';\n"
+    config << "';\n$i = 0;\n$i++;\n$cfg['Servers'][$i]['auth_type'] = 'config';\n"
+           << "$cfg['Servers'][$i]['user'] = 'root';\n$cfg['Servers'][$i]['password'] = '';\n"
            << "$cfg['Servers'][$i]['host'] = '127.0.0.1';\n$cfg['Servers'][$i]['port'] = " << port << ";\n"
-           << "$cfg['Servers'][$i]['AllowNoPassword'] = false;\n";
+           << "$cfg['Servers'][$i]['AllowNoPassword'] = true;\n";
     if (!config) fail(L"Could not write phpMyAdmin configuration.");
+}
+
+std::string utf8Path(const std::filesystem::path& path) {
+    const auto wide = path.generic_wstring();
+    const int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide.data(),
+        static_cast<int>(wide.size()), nullptr, 0, nullptr, nullptr);
+    if (size <= 0) fail(L"Could not encode a path for Nginx.");
+    std::string value(static_cast<size_t>(size), '\0');
+    if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide.data(),
+        static_cast<int>(wide.size()), value.data(), size, nullptr, nullptr))
+        fail(L"Could not encode a path for Nginx.");
+    return value;
+}
+
+void replaceAll(std::string& text, std::string_view token, std::string_view replacement) {
+    size_t position = 0;
+    while ((position = text.find(token, position)) != std::string::npos) {
+        text.replace(position, token.size(), replacement);
+        position += replacement.size();
+    }
+}
+
+void enablePhpMyAdminAutoLogin(const std::filesystem::path& root) {
+    const auto configPath = root / L"www" / L"phpmyadmin" / L"config.inc.php";
+    std::error_code error;
+    if (!std::filesystem::is_regular_file(configPath, error)) {
+        if (error) fail(L"Could not inspect phpMyAdmin's configuration.");
+        return;
+    }
+    std::ifstream input(configPath, std::ios::binary);
+    std::string source((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+    if (!input.good() && !input.eof()) fail(L"Could not read phpMyAdmin's configuration.");
+    // Release the existing file handle before atomically replacing configPath.
+    // MSVC's ifstream sharing mode can otherwise make MoveFileEx fail with
+    // ERROR_ACCESS_DENIED even though the installer owns the destination.
+    input.close();
+
+    constexpr std::string_view marker = "// Yeet managed local phpMyAdmin login.";
+    constexpr std::string_view oldAllowNoPassword = "$cfg['Servers'][$i]['AllowNoPassword'] = false;";
+    const bool managed = source.find(marker) != std::string::npos ||
+        (source.find("$cfg['blowfish_secret']") != std::string::npos &&
+         source.find("$cfg['Servers'][$i]['host'] = '127.0.0.1';") != std::string::npos &&
+         source.find(oldAllowNoPassword) != std::string::npos);
+    if (!managed) return;
+
+    replaceAll(source, "$cfg['Servers'][$i]['auth_type'] = 'cookie';",
+        "$cfg['Servers'][$i]['auth_type'] = 'config';");
+    replaceAll(source, oldAllowNoPassword,
+        "$cfg['Servers'][$i]['AllowNoPassword'] = true;");
+    const std::string authLine = "$cfg['Servers'][$i]['auth_type'] = 'config';";
+    const auto authPosition = source.find(authLine);
+    if (authPosition == std::string::npos) return;
+    const auto afterAuth = authPosition + authLine.size();
+    if (source.find("$cfg['Servers'][$i]['user'] = ") == std::string::npos)
+        source.insert(afterAuth, "\n$cfg['Servers'][$i]['user'] = 'root';");
+    if (source.find("$cfg['Servers'][$i]['password'] = ") == std::string::npos) {
+        const auto passwordPosition = source.find(authLine) + authLine.size();
+        source.insert(passwordPosition, "\n$cfg['Servers'][$i]['password'] = '';" );
+    }
+    if (source.find("$cfg['Servers'][$i]['AllowNoPassword'] = true;") == std::string::npos)
+        source += "\n$cfg['Servers'][$i]['AllowNoPassword'] = true;\n";
+    if (source.find(marker) == std::string::npos) {
+        const auto opening = source.find("<?php");
+        if (opening == std::string::npos)
+            source.insert(0, "<?php\n" + std::string(marker) + "\n");
+        else {
+            const auto lineEnd = source.find('\n', opening);
+            source.insert(lineEnd == std::string::npos ? source.size() : lineEnd + 1,
+                std::string(marker) + "\n");
+        }
+    }
+
+    auto temporary = configPath;
+    temporary += L".yeet.tmp";
+    std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
+    if (!output) fail(L"Could not write phpMyAdmin's no-password local login configuration.");
+    output.write(source.data(), static_cast<std::streamsize>(source.size()));
+    output.close();
+    if (!output) {
+        std::filesystem::remove(temporary, error);
+        fail(L"Could not write phpMyAdmin's no-password local login configuration.");
+    }
+    if (!MoveFileExW(temporary.c_str(), configPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        const DWORD code = GetLastError();
+        std::filesystem::remove(temporary, error);
+        fail(L"Could not apply phpMyAdmin's local login configuration (Win32 error " +
+            std::to_wstring(code) + L").");
+    }
+}
+
+void patchPhpMyAdminPhpCompatibility(const std::filesystem::path& root) {
+    const auto uriPath = root / L"www" / L"phpmyadmin" / L"vendor" / L"slim" / L"psr7" / L"src" / L"Uri.php";
+    std::error_code error;
+    if (!std::filesystem::is_regular_file(uriPath, error)) {
+        if (error) fail(L"Could not inspect phpMyAdmin's bundled URI implementation.");
+        return;
+    }
+    std::ifstream input(uriPath, std::ios::binary);
+    std::string source((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+    if (!input.good() && !input.eof()) fail(L"Could not read phpMyAdmin's bundled URI implementation.");
+    const auto original = source;
+    replaceAll(source, "is_integer($port)", "is_int($port)");
+    if (source == original) return;
+
+    auto temporary = uriPath;
+    temporary += L".yeet.tmp";
+    std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
+    if (!output) fail(L"Could not write phpMyAdmin's PHP 8.6 compatibility fix.");
+    output.write(source.data(), static_cast<std::streamsize>(source.size()));
+    output.close();
+    if (!output) {
+        std::filesystem::remove(temporary, error);
+        fail(L"Could not write phpMyAdmin's PHP 8.6 compatibility fix.");
+    }
+    if (!MoveFileExW(temporary.c_str(), uriPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        const DWORD code = GetLastError();
+        std::filesystem::remove(temporary, error);
+        fail(L"Could not apply phpMyAdmin's PHP 8.6 compatibility fix (Win32 error " +
+            std::to_wstring(code) + L").");
+    }
+}
+
+void configureNginxRuntime(const std::filesystem::path& root, const std::filesystem::path& runtime,
+                           const std::string& templateText, bool force) {
+    std::error_code error;
+    if (!std::filesystem::is_regular_file(runtime / L"nginx.exe", error)) return;
+    const auto configPath = runtime / L"conf" / L"nginx.conf";
+    if (!force && std::filesystem::is_regular_file(configPath, error)) {
+        std::ifstream current(configPath, std::ios::binary);
+        std::string contents((std::istreambuf_iterator<char>(current)), std::istreambuf_iterator<char>());
+        if (!current.good() && !current.eof()) fail(L"Could not inspect the installed Nginx configuration.");
+        const bool managed = contents.find("# Yeet-managed configuration") != std::string::npos ||
+            (contents.find("logs/yeet-nginx-error.log") != std::string::npos &&
+             contents.find("generated/sites/*.conf") != std::string::npos);
+        if (!managed) return;
+    }
+
+    std::string config = templateText;
+    if (config.find("include mime.types;") == std::string::npos)
+        replaceAll(config, "http {", "http {\n    include mime.types;\n    default_type application/octet-stream;");
+    replaceAll(config, "@YEET_WEB_ROOT@", utf8Path(root / L"www"));
+    replaceAll(config, "@YEET_CONFIG_ROOT@", utf8Path(root / L"config"));
+    replaceAll(config, "@YEET_HTTP_PORT@", std::to_string(GetPrivateProfileIntW(
+        L"ports", L"http", 8080, (root / L"yeet.ini").c_str())));
+    replaceAll(config, "@YEET_FASTCGI_PORT@", std::to_string(GetPrivateProfileIntW(
+        L"ports", L"fastcgi", 9000, (root / L"yeet.ini").c_str())));
+    std::filesystem::create_directories(configPath.parent_path(), error);
+    if (error) fail(L"Could not create the Nginx configuration folder.");
+    std::ofstream output(configPath, std::ios::binary | std::ios::trunc);
+    if (!output) fail(L"Could not write Nginx's Yeet configuration.");
+    output.write(config.data(), static_cast<std::streamsize>(config.size()));
+    if (!output) fail(L"Could not write Nginx's Yeet configuration.");
+}
+
+void configureNginx(const std::filesystem::path& root, bool force) {
+    const auto templatePath = root / L"resources" / L"nginx.conf.example";
+    std::ifstream input(templatePath, std::ios::binary);
+    std::string templateText((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+    if (!input.good() && !input.eof()) fail(L"Could not read Yeet's Nginx configuration template.");
+    if (templateText.empty()) fail(L"Yeet's Nginx configuration template is empty.");
+    const auto nginxRoot = root / L"bin" / L"nginx";
+    configureNginxRuntime(root, nginxRoot, templateText, force);
+    std::error_code error;
+    if (!std::filesystem::is_directory(nginxRoot, error)) return;
+    for (const auto& entry : std::filesystem::directory_iterator(nginxRoot, error)) {
+        if (error) break;
+        if (entry.is_directory(error)) configureNginxRuntime(root, entry.path(), templateText, force);
+    }
+    if (error) fail(L"Could not inspect installed Nginx runtimes.");
 }
 
 bool isWithin(const std::filesystem::path& child, const std::filesystem::path& parent) {
@@ -526,11 +696,14 @@ void installPackage(const std::filesystem::path& source, const std::filesystem::
 
     const bool exists = std::filesystem::exists(destination, error);
     if (error) fail(L"Could not inspect the installation folder.");
+    bool existingYeet = false;
     if (exists) {
         if (!std::filesystem::is_directory(destination, error))
             fail(L"The selected installation path is a file.");
         const auto existingExe = destination / L"yeet.exe";
-        if (!std::filesystem::is_regular_file(existingExe, error)) {
+        existingYeet = std::filesystem::is_regular_file(existingExe, error);
+        if (error) fail(L"Could not inspect the existing Yeet installation.");
+        if (!existingYeet) {
             std::filesystem::directory_iterator current(destination, error);
             if (error || current != std::filesystem::directory_iterator{})
                 fail(L"Choose an empty folder or an existing Yeet installation.");
@@ -552,6 +725,8 @@ void installPackage(const std::filesystem::path& source, const std::filesystem::
         configurePhpMyAdminPhp(destination);
         configurePhpMyAdmin(destination);
     }
+    enablePhpMyAdminAutoLogin(destination);
+    patchPhpMyAdminPhpCompatibility(destination);
     copyDirectory(package / L"config" / L"templates", destination / L"config" / L"templates", true);
     copyFile(package / L"resources" / L"nginx.conf.example", destination / L"resources" / L"nginx.conf.example", true);
     copyFile(package / L"resources" / L"php.ini.example", destination / L"resources" / L"php.ini.example", true);
@@ -559,6 +734,7 @@ void installPackage(const std::filesystem::path& source, const std::filesystem::
         std::filesystem::create_directories(destination / folder, error);
         if (error) fail(L"Could not create Yeet's working folders.");
     }
+    configureNginx(destination, !existingYeet);
     registerUninstallEntry(destination);
     setUserPathEntry(destination, addYeetToPath);
     setDesktopShortcut(destination, createDesktopShortcut);
