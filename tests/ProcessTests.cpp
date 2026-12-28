@@ -36,6 +36,8 @@ struct TestDirectory {
         DeleteFileW(executable.c_str());
         DeleteFileW((path + L"\\stdout.log").c_str());
         DeleteFileW((path + L"\\stderr.log").c_str());
+        DeleteFileW((path + L"\\job-stdout.log").c_str());
+        DeleteFileW((path + L"\\job-stderr.log").c_str());
         RemoveDirectoryW(path.c_str());
     }
 };
@@ -51,6 +53,7 @@ DWORD awaitExit(yeet::Process& process) {
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
+
     if (argc == 2 && std::wstring_view(argv[1]) == L"--wait") {
         Sleep(INFINITE);
         return 0;
@@ -154,6 +157,21 @@ int wmain(int argc, wchar_t** argv) {
         const std::string stdoutText((std::istreambuf_iterator<char>(stdoutFile)), {});
         const std::string stderrText((std::istreambuf_iterator<char>(stderrFile)), {});
         require(stdoutText == "stdout captured" && stderrText == "stderr captured", "restricted stdout/stderr handle inheritance");
+        const auto jobStdoutPath = directory.path + L"\\job-stdout.log";
+        const auto jobStderrPath = directory.path + L"\\job-stderr.log";
+        yeet::UniqueHandle redirectedJob(CreateJobObjectW(nullptr, nullptr));
+        require(static_cast<bool>(redirectedJob), "create redirected-process job");
+        Child redirectedChild;
+        require(redirectedChild.process.start(directory.executable, L"--probeenv", directory.path, error,
+            redirectedJob.get(), jobStdoutPath, jobStderrPath, {L"YEET_TEST_VALUE=from Yeet"}),
+            "start child with Job Object and redirected output together");
+        require(awaitExit(redirectedChild.process) == 0, "job-assigned redirected child exits");
+        std::ifstream jobStdoutFile(jobStdoutPath, std::ios::binary);
+        std::ifstream jobStderrFile(jobStderrPath, std::ios::binary);
+        const std::string jobStdoutText((std::istreambuf_iterator<char>(jobStdoutFile)), {});
+        const std::string jobStderrText((std::istreambuf_iterator<char>(jobStderrFile)), {});
+        require(jobStdoutText == "stdout captured" && jobStderrText == "stderr captured",
+            "Job Object and restricted log handle inheritance work together");
         child.process.reset();
 
         yeet::UniqueHandle job(CreateJobObjectW(nullptr, nullptr));

@@ -97,6 +97,24 @@ bool NginxService::prepareStart(std::wstring& message) const {
     }
     DWORD pid = 0, error = 0;
     auto existing = readPid(pid, error);
+    // A previous nginx -t or an interrupted startup can leave an empty PID
+    // file. It cannot identify a running master, so remove only that empty
+    // artifact while holding a handle that denies concurrent writes/deletes.
+    if (!existing && error == ERROR_INVALID_DATA) {
+        UniqueHandle empty(CreateFileW(pidPath_.c_str(), GENERIC_READ | DELETE, FILE_SHARE_READ,
+            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+        if (!empty) {
+            error = GetLastError();
+        } else {
+            LARGE_INTEGER size{};
+            FILE_DISPOSITION_INFO deletion{TRUE};
+            if (!GetFileSizeEx(empty.get(), &size)) error = GetLastError();
+            else if (size.QuadPart != 0) error = ERROR_INVALID_DATA;
+            else if (!SetFileInformationByHandle(empty.get(), FileDispositionInfo, &deletion, sizeof(deletion)))
+                error = GetLastError();
+            else error = ERROR_FILE_NOT_FOUND;
+        }
+    }
     if (existing || (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND)) {
         message = failure(L"Refusing to start: reserved Nginx PID file already exists or cannot be validated: " +
             pidPath_ + L"\nResolve the existing instance before starting another.", existing ? ERROR_ALREADY_EXISTS : error);

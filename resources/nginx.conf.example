@@ -1,4 +1,4 @@
-# Minimal local development config. Replace the two @YEET_*@ values before use.
+# Yeet-managed configuration. Paths and ports are filled by Yeet Setup.
 # Yeet supplies a dedicated pid directive; do not add a pid directive here.
 worker_processes 1;
 error_log logs/yeet-nginx-error.log notice;
@@ -8,9 +8,11 @@ events {
 }
 
 http {
+    include mime.types;
+    default_type application/octet-stream;
     access_log off;
     server {
-        listen 127.0.0.1:8080;
+        listen 127.0.0.1:@YEET_HTTP_PORT@;
         server_name localhost;
         root "@YEET_WEB_ROOT@";
         index index.php index.html;
@@ -20,7 +22,7 @@ http {
         location ~ \.php$ {
             try_files $uri =404;
             include fastcgi_params;
-            fastcgi_pass 127.0.0.1:9000;
+            fastcgi_pass 127.0.0.1:@YEET_FASTCGI_PORT@;
             fastcgi_param SCRIPT_FILENAME $realpath_root$fastcgi_script_name;
             fastcgi_param REDIRECT_STATUS 200;
         }

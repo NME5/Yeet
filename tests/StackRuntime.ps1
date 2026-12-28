@@ -69,6 +69,7 @@ try {
     Copy-Item -LiteralPath (Join-Path $sourceNginx 'nginx.exe') -Destination $nginx
     Get-ChildItem -LiteralPath $sourceNginx -Filter '*.dll' -File | Copy-Item -Destination $nginx
     Copy-Item -LiteralPath (Join-Path $sourceNginx 'conf\fastcgi_params') -Destination (Join-Path $nginx 'conf')
+    Copy-Item -LiteralPath (Join-Path $sourceNginx 'conf\mime.types') -Destination (Join-Path $nginx 'conf')
     $ini = Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\yeet.ini') -Raw
     $ini = $ini.Replace('http=8080', "http=$httpPort").Replace('fastcgi=9000', "fastcgi=$fastcgiPort")
     [IO.File]::WriteAllText((Join-Path $root 'yeet.ini'), $ini)
@@ -76,8 +77,8 @@ try {
     $webRoot = (Join-Path $root 'www').Replace('\', '/')
     $configRoot = (Join-Path $root 'config').Replace('\', '/')
     $nginxConfig = $nginxTemplate.Replace('@YEET_WEB_ROOT@', $webRoot).Replace('@YEET_CONFIG_ROOT@', $configRoot)
-    $nginxConfig = $nginxConfig.Replace('listen 127.0.0.1:8080;', "listen 127.0.0.1:$httpPort;")
-    $nginxConfig = $nginxConfig.Replace('fastcgi_pass 127.0.0.1:9000;', "fastcgi_pass 127.0.0.1:$fastcgiPort;")
+    $nginxConfig = $nginxConfig.Replace('@YEET_HTTP_PORT@', [string]$httpPort)
+    $nginxConfig = $nginxConfig.Replace('@YEET_FASTCGI_PORT@', [string]$fastcgiPort)
     [IO.File]::WriteAllText((Join-Path $nginx 'conf\nginx.conf'), $nginxConfig)
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot '..\www\index.php') -Destination (Join-Path $root 'www')
     # Use isolated loopback ports; never stop an unrelated listener.

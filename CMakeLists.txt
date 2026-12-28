@@ -133,7 +133,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/bin")
     )
 endif()
 
-install(TARGETS yeet yeet_hosts_helper yeet_setup yeet_uninstall RUNTIME DESTINATION .)
+install(TARGETS yeet yeet_hosts_helper yeet_uninstall RUNTIME DESTINATION .)
 install(FILES yeet.ini DESTINATION .)
 install(FILES
     resources/nginx.conf.example
@@ -142,7 +142,12 @@ install(FILES
 )
 install(FILES config/templates/site.conf.tpl DESTINATION config/templates)
 if(YEET_PACKAGE_RUNTIMES AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/bin")
-    install(DIRECTORY bin/ DESTINATION bin)
+    install(DIRECTORY bin/ DESTINATION bin
+        PATTERN "*.pdb" EXCLUDE
+        PATTERN "*.lib" EXCLUDE
+        PATTERN "*.exp" EXCLUDE
+        PATTERN "*.ilk" EXCLUDE
+    )
     install(DIRECTORY "${PHPMYADMIN_SOURCE}/" DESTINATION bin/phpmyadmin/5.2.3)
 endif()
 
@@ -178,5 +183,10 @@ if(BUILD_TESTING)
         -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/StackRuntime.ps1"
         -Exe "$<TARGET_FILE:yeet>")
     set_tests_properties(php_nginx_stack PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)
-    set_tests_properties(cli_smoke nginx_runtime php_nginx_stack PROPERTIES RUN_SERIAL TRUE)
+    add_test(NAME mysql_runtime COMMAND "${POWERSHELL_EXECUTABLE}"
+        -NoProfile -ExecutionPolicy Bypass
+        -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/MySqlRuntime.ps1"
+        -Exe "$<TARGET_FILE:yeet>" -MysqlDirectory "${CMAKE_CURRENT_SOURCE_DIR}/bin/mysql")
+    set_tests_properties(mysql_runtime PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
+    set_tests_properties(cli_smoke nginx_runtime mysql_runtime php_nginx_stack PROPERTIES RUN_SERIAL TRUE)
 endif()

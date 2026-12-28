@@ -65,6 +65,7 @@ try {
     # Stock Windows distributions are standalone; retain any adjacent runtime DLLs.
     Get-ChildItem -LiteralPath ([IO.Path]::GetDirectoryName($sourceNginx)) -Filter '*.dll' -File |
         Copy-Item -Destination $runtime
+    Copy-Item -LiteralPath (Join-Path ([IO.Path]::GetDirectoryName($sourceNginx)) 'conf\mime.types') -Destination (Join-Path $runtime 'conf')
     $listener = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, 0)
     $listener.Start()
     $port = $listener.LocalEndpoint.Port
@@ -113,7 +114,10 @@ try {
     Copy-Item -LiteralPath $sourceNginxConfig -Destination (Join-Path $runtime 'conf')
     New-Item -ItemType Directory -Path (Join-Path $testRoot 'www') | Out-Null
     $sample = Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\resources\nginx.conf.example') -Raw
-    $sample = $sample.Replace('@YEET_WEB_ROOT@', (Join-Path $testRoot 'www').Replace('\', '/')).Replace('127.0.0.1:8080', "127.0.0.1:$port")
+    $sample = $sample.Replace('@YEET_WEB_ROOT@', (Join-Path $testRoot 'www').Replace('\', '/'))
+    $sample = $sample.Replace('@YEET_CONFIG_ROOT@', (Join-Path $testRoot 'config').Replace('\', '/'))
+    $sample = $sample.Replace('@YEET_HTTP_PORT@', [string]$port)
+    $sample = $sample.Replace('@YEET_FASTCGI_PORT@', '9000')
     [IO.File]::WriteAllText($configPath, $sample)
     [void](Invoke-Yeet 'start' 0 'nginx started')
     [void](Invoke-Yeet 'stop' 0 'stopped gracefully')

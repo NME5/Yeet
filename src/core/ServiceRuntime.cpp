@@ -4,12 +4,28 @@
 #include "DatabaseService.h"
 #include "Log.h"
 
+#include <cstdint>
+#include <string_view>
+
 namespace yeet {
 namespace {
 
 constexpr DWORD stateMagic = 0x4E344559; // "YE4N": Nginx master identity
 constexpr DWORD stoppingMagic = 0x53344559; // "YE4S": a graceful stop was attempted
 constexpr UINT serviceExitMessage = WM_APP + 3;
+
+std::uint64_t jobPathIdentity(std::wstring_view path) noexcept {
+    std::uint64_t hash = 14695981039346656037ull;
+    for (wchar_t character : path) {
+        if (character == L'/')
+            character = L'\\';
+        if (character >= L'A' && character <= L'Z')
+            character += L'a' - L'A';
+        hash ^= static_cast<std::uint16_t>(character);
+        hash *= 1099511628211ull;
+    }
+    return hash;
+}
 
 struct StateRecord {
     DWORD magic;
@@ -59,7 +75,8 @@ ServiceRuntime::ServiceRuntime(const ServiceConfig& config, bool killOnJobClose)
     : config_(config), stateFilePath_((std::filesystem::path(config.workingDirectory) /
         (L"logs/yeet-" + config.name + L".state")).wstring()), crashCleanupRequired_(killOnJobClose) {
     if (config.name == L"nginx") nginx_.emplace(config);
-    const auto jobName = L"Local\\Yeet.Job." + config.name;
+    const auto jobName = L"Local\\Yeet.Job." + config.name + L"." +
+        std::to_wstring(jobPathIdentity(config.workingDirectory));
     job_.reset(CreateJobObjectW(nullptr, jobName.c_str()));
     if (job_ && killOnJobClose) setCrashCleanup(true);
 }

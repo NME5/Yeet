@@ -1,14 +1,34 @@
 #include "DatabaseService.h"
 #include "Log.h"
 
+#include <system_error>
+
 namespace yeet {
 namespace {
+bool isDirectoryIfPresent(const std::filesystem::path& path, std::error_code& error) {
+    const bool result = std::filesystem::is_directory(path, error);
+    if (error == std::errc::no_such_file_or_directory) {
+        error.clear();
+        return false;
+    }
+    return result;
+}
+
+bool isRegularFileIfPresent(const std::filesystem::path& path, std::error_code& error) {
+    const bool result = std::filesystem::is_regular_file(path, error);
+    if (error == std::errc::no_such_file_or_directory) {
+        error.clear();
+        return false;
+    }
+    return result;
+}
+
 bool hasInitializedData(const ServiceConfig& config, const std::filesystem::path& directory,
                         std::error_code& error) {
     if (config.name == L"postgresql")
-        return std::filesystem::is_regular_file(directory / L"PG_VERSION", error);
-    const bool systemDirectory = std::filesystem::is_directory(directory / L"mysql", error);
-    return systemDirectory && !error && std::filesystem::is_regular_file(directory / L"ibdata1", error);
+        return isRegularFileIfPresent(directory / L"PG_VERSION", error);
+    const bool systemDirectory = isDirectoryIfPresent(directory / L"mysql", error);
+    return systemDirectory && !error && isRegularFileIfPresent(directory / L"ibdata1", error);
 }
 
 bool initializeMySql(const ServiceConfig& config, const std::filesystem::path& directory, HANDLE job,
