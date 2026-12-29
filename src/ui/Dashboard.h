@@ -32,6 +32,7 @@ class Dashboard {
     };
     enum class Action {
         None,
+        Disabled,
         Navigate,
         Back,
         Forward,
@@ -76,7 +77,14 @@ class Dashboard {
     void paint();
     void invalidate();
     void filter();
-    void navigate(Page page, bool remember = true);
+    struct Location {
+        Page page;
+        std::wstring selected, query;
+        int first;
+    };
+    Location location() const;
+    void restore(const Location& destination);
+    void navigate(Page page);
     void select(int row);
     void scroll(int first);
     void scrollLogs(int first, bool animated = false);
@@ -104,7 +112,7 @@ class Dashboard {
     std::vector<std::wstring> logLines_;
     std::vector<int> filtered_;
     Page page_ = Page::Services;
-    std::vector<Page> back_, forward_;
+    std::vector<Location> back_, forward_;
     std::wstring selected_, query_, message_, report_;
     Target hover_, pressed_;
     int first_ = 0, wheel_ = 0, dragOffset_ = 0, activityHeight_ = 142;

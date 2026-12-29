@@ -463,23 +463,32 @@ void Dashboard::select(int row) {
     selected_ = items_[filtered_[row]].key;
     scroll(std::clamp(first_, row - view_->capacity + 1, row));
 }
-void Dashboard::navigate(Page page, bool remember) {
+Dashboard::Location Dashboard::location() const {
+    return {page_, selected_, query_, first_};
+}
+
+void Dashboard::navigate(Page page) {
     if (page_ == page)
         return;
-    if (remember) {
-        if (back_.size() >= 64)
-            back_.erase(back_.begin());
-        back_.push_back(page_);
-        forward_.clear();
-    }
-    page_ = page;
-    first_ = 0;
+    if (back_.size() >= 64)
+        back_.erase(back_.begin());
+    back_.push_back(location());
+    forward_.clear();
+    restore({page, {}, {}, 0});
+}
+
+void Dashboard::restore(const Location& destination) {
     SetFocus(window_);
-    SetWindowTextW(search_, L"");
-    ShowWindow(search_, SW_HIDE);
-    query_.clear();
+    page_ = destination.page;
+    wheel_ = 0;
+    // SetWindowText sends EN_CHANGE synchronously, resetting the selection and scroll.
+    SetWindowTextW(search_, destination.query.c_str());
+    query_ = destination.query;
+    ShowWindow(search_, query_.empty() ? SW_HIDE : SW_SHOWNA);
     resize();
+    selected_ = destination.selected;
     filter();
+    scroll(destination.first);
 }
 
 void Dashboard::paint() {
@@ -524,21 +533,11 @@ void Dashboard::paint() {
         }
         g.center(b, glyph, !enabled ? p.line : active ? p.accent : p.ink, glyphFont);
     };
-    auto directionTool = [&](Box b, Target t, bool pointsLeft, bool enabled) {
-        if (enabled) {
-            area(b, t);
-            if (hover_ == t)
-                g.fill(b, p.hover, 6);
-        }
-        const float centerX = (b.left + b.right) * .5f;
-        const float centerY = (b.top + b.bottom) * .5f;
-        const float tipX = centerX + (pointsLeft ? -5.0f : 5.0f);
-        const float wingX = centerX + (pointsLeft ? -1.0f : 1.0f);
-        const float tailX = centerX + (pointsLeft ? 6.0f : -6.0f);
-        ID2D1Brush* color = g.ink(enabled ? p.ink : p.muted);
-        g.canvas->DrawLine(D2D1::Point2F(tailX, centerY), D2D1::Point2F(tipX, centerY), color, 2.1f);
-        g.canvas->DrawLine(D2D1::Point2F(wingX, centerY - 5.0f), D2D1::Point2F(tipX, centerY), color, 2.1f);
-        g.canvas->DrawLine(D2D1::Point2F(wingX, centerY + 5.0f), D2D1::Point2F(tipX, centerY), color, 2.1f);
+    auto historyTool = [&](Box b, Action action, wstring_view glyph, bool enabled) {
+        // Reserve disabled buttons too, so they never act as a draggable caption.
+        if (!enabled)
+            area(b, {Action::Disabled});
+        tool(b, {action}, glyph, enabled);
     };
     auto button = [&](Box b, Target t, wstring_view s, bool primary = false, bool enabled = true,
                       bool loading = false) {
@@ -583,8 +582,8 @@ void Dashboard::paint() {
 
     g.fill(box(side, 0, w - side, bar), p.panel);
     rule(side, bar - 1, w - side);
-    directionTool(box(side + 10, 14, 28, 30), {Action::Back}, true, !back_.empty());
-    directionTool(box(side + 39, 14, 28, 30), {Action::Forward}, false, !forward_.empty());
+    historyTool(box(side + 10, 14, 28, 30), Action::Back, L"\uE76B", !back_.empty());
+    historyTool(box(side + 39, 14, 28, 30), Action::Forward, L"\uE76C", !forward_.empty());
     g.label(box(side + 81, 0, 143, bar), pages[int(page_)], p.ink, title);
     const int sx = settings ? w - 82 : int(v.search.left);
     tool(box(sx - 78, 14, 32, 30), {Action::Refresh}, L"\uE72C", !busy_);
@@ -838,7 +837,14 @@ void Dashboard::paint() {
     g.fill(box(side, h - footer + 1, w - side, footer - 1), p.panel);
     g.dot(float(left + 3), float(h - 16), 3.5f, running ? p.green : p.muted);
     g.label(box(left + 15, h - footer, 218, footer), summary + L"   ·   " + projects, p.muted, captionFont);
-    if (!message_.empty()) {
+    if ((hover_.action == Action::Back && !back_.empty()) ||
+        (hover_.action == Action::Forward && !forward_.empty())) {
+        const bool back = hover_.action == Action::Back;
+        const auto& destination = back ? back_.back() : forward_.back();
+        const wstring hint = wstring(back ? L"Back to " : L"Forward to ") + pages[int(destination.page)];
+        g.label(box(left + 235, h - footer, w - left - 252, footer), hint, p.ink, captionFont,
+                DWRITE_TEXT_ALIGNMENT_TRAILING);
+    } else if (!message_.empty()) {
         const auto b = box(left + 235, h - footer, w - left - 252, footer);
         g.label(b, message_, report_.empty() ? p.muted : p.accent, captionFont, DWRITE_TEXT_ALIGNMENT_TRAILING);
         if (!report_.empty())
@@ -880,8 +886,8 @@ void Dashboard::activate(Target t) {
         auto& from = t.action == Action::Back ? back_ : forward_;
         auto& to = t.action == Action::Back ? forward_ : back_;
         if (!from.empty()) {
-            to.push_back(page_);
-            navigate(from.back(), false);
+            to.push_back(location());
+            restore(from.back());
             from.pop_back();
         }
         return;
@@ -930,6 +936,8 @@ void Dashboard::activate(Target t) {
         }
         break;
     case Action::None:
+    case Action::Disabled:
+    case Action::ResizeLog:
     case Action::Scroll:
     case Action::LogScroll:
         return;
@@ -1272,7 +1280,8 @@ LRESULT Dashboard::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         const auto next = hit(point);
-        SetCursor(LoadCursorW(nullptr, next.action == Action::ResizeLog ? IDC_SIZENS : IDC_ARROW));
+        const bool history = next.action == Action::Back || next.action == Action::Forward;
+        SetCursor(LoadCursorW(nullptr, next.action == Action::ResizeLog ? IDC_SIZENS : history ? IDC_HAND : IDC_ARROW));
         if (next != hover_) {
             hover_ = next;
             TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd, 0};
