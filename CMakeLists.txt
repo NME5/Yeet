@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(Yeet VERSION 1.0.0 LANGUAGES CXX)
+project(Yeet VERSION 1.1.0 LANGUAGES CXX)
 enable_language(RC)
 option(YEET_PACKAGE_RUNTIMES "Include local bin runtime folders in the installed package" OFF)
 set(YEET_SETUP_PAYLOAD "" CACHE FILEPATH "ZIP package embedded in the Yeet setup executable")
@@ -55,6 +55,9 @@ add_executable(yeet_setup WIN32
     resources/yeet.rc
     resources/setup.rc
     src/installer/Setup.cpp
+    src/core/Config.cpp
+    src/core/ConfigManager.cpp
+    src/core/ServiceRegistry.cpp
 )
 set_target_properties(yeet_setup PROPERTIES
     OUTPUT_NAME "yeet-setup"
@@ -81,6 +84,9 @@ add_executable(yeet_uninstall WIN32
     resources/yeet.rc
     resources/setup.rc
     src/installer/Setup.cpp
+    src/core/Config.cpp
+    src/core/ConfigManager.cpp
+    src/core/ServiceRegistry.cpp
 )
 set_target_properties(yeet_uninstall PROPERTIES
     OUTPUT_NAME "yeet-uninstall"
@@ -95,8 +101,9 @@ set(PHPMYADMIN_ARCHIVE "${CMAKE_CURRENT_SOURCE_DIR}/resources/packages/phpMyAdmi
 set(PHPMYADMIN_STAGE "${CMAKE_CURRENT_BINARY_DIR}/optional/phpmyadmin/5.2.3")
 set(PHPMYADMIN_SOURCE "${PHPMYADMIN_STAGE}/phpMyAdmin-5.2.3-all-languages")
 add_custom_command(OUTPUT "${PHPMYADMIN_SOURCE}/index.php"
+    COMMAND "${CMAKE_COMMAND}" -E rm -rf "${PHPMYADMIN_STAGE}"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${PHPMYADMIN_STAGE}"
-    COMMAND "${CMAKE_COMMAND}" -E tar xvf "${PHPMYADMIN_ARCHIVE}"
+    COMMAND "${CMAKE_COMMAND}" -E tar xf "${PHPMYADMIN_ARCHIVE}"
     WORKING_DIRECTORY "${PHPMYADMIN_STAGE}"
     DEPENDS "${PHPMYADMIN_ARCHIVE}"
     VERBATIM
@@ -135,6 +142,7 @@ endif()
 
 install(TARGETS yeet yeet_hosts_helper yeet_uninstall RUNTIME DESTINATION .)
 install(FILES yeet.ini DESTINATION .)
+install(FILES www/index.php DESTINATION www)
 install(FILES
     resources/nginx.conf.example
     resources/php.ini.example
