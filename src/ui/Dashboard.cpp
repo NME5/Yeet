@@ -23,6 +23,9 @@ constexpr UINT finished = WM_APP + 21;
 constexpr UINT_PTR spinner = 1, activityTimer = 2, logScrollTimer = 3;
 constexpr int side = 184, bar = 58, footer = 32, rowHeight = 46;
 constexpr int activityLines = 4;
+constexpr int settingsTop = bar + 45, settingsRow = 34, settingsFieldWidth = 88;
+constexpr const wchar_t* settingLabels[] = {L"Nginx HTTP port", L"PHP FastCGI port", L"MySQL port",
+    L"Upload request limit (MiB)", L"FastCGI read timeout (seconds)", L"PHP workers"};
 constexpr const wchar_t* pages[] = {L"Services", L"Sites", L"Databases", L"Settings"};
 constexpr const wchar_t* symbols[] = {L"\uE950", L"\uE774", L"\uEEDA", L"\uE713"};
 constexpr const wchar_t* locations[] = {L"www", L"config", L"logs"};
@@ -242,6 +245,7 @@ void Dashboard::theme() {
     HFONT font = CreateFontW(-MulDiv(14, dpi_, 96), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                              OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
     SendMessageW(search_, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+    for (HWND edit : settingsEdits_) SendMessageW(edit, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
     if (searchFont_)
         DeleteObject(searchFont_);
     searchFont_ = font;
@@ -281,6 +285,18 @@ bool Dashboard::show() {
             DestroyWindow(window_);
             return false;
         }
+        for (auto& edit : settingsEdits_) {
+            edit = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_TABSTOP | ES_NUMBER | ES_RIGHT | ES_AUTOHSCROLL,
+                0, 0, 1, 1, window_, nullptr, instance_, nullptr);
+            if (!edit) {
+                DestroyWindow(window_);
+                return false;
+            }
+            SendMessageW(edit, EM_SETLIMITTEXT, 5, 0);
+            SendMessageW(edit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(4, 4));
+        }
+        settings_ = services_.settings();
+        showSettingsValues();
         SetWindowPos(window_, nullptr, 0, 0, 0, 0,
                      SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         SendMessageW(search_, EM_SETLIMITTEXT, 128, 0);
@@ -291,6 +307,18 @@ bool Dashboard::show() {
     ShowWindow(window_, IsIconic(window_) ? SW_RESTORE : SW_SHOW);
     SetForegroundWindow(window_);
     UpdateWindow(window_);
+    return true;
+}
+
+bool Dashboard::showServiceSettings(std::wstring_view service) {
+    const size_t portIndex = service == L"nginx" ? 0 : service == L"php" ? 1 : service == L"mysql" ? 2 : settingsEdits_.size();
+    if (portIndex >= settingsEdits_.size() || !show())
+        return false;
+    navigate(Page::Settings);
+    settings_ = services_.settings();
+    showSettingsValues();
+    SetFocus(settingsEdits_[portIndex]);
+    SendMessageW(settingsEdits_[portIndex], EM_SETSEL, 0, -1);
     return true;
 }
 
@@ -315,6 +343,12 @@ void Dashboard::resize() {
     MoveWindow(search_, px(int(v.search.left) + 29), px(20), px(sw - 54), px(19), TRUE);
     v.details = inspector_ && v.width >= 966 && page_ != Page::Settings && v.height >= 526;
     v.end = v.width - (v.details ? 236 : 0);
+    for (size_t i = 0; i < settingsEdits_.size(); ++i) {
+        const int y = settingsTop + static_cast<int>(i) * settingsRow;
+        MoveWindow(settingsEdits_[i], px(v.end - 24 - settingsFieldWidth), px(y + 7),
+            px(settingsFieldWidth), px(19), TRUE);
+    }
+    updateSettingsControls();
     v.top = bar + 64 + 32;
     if (page_ == Page::Services) {
         constexpr int minimumLogHeight = 96;
@@ -345,7 +379,11 @@ void Dashboard::setSites(std::vector<ProjectSite> sites) {
 void Dashboard::refresh() {
     if (busy_ || !window_)
         return;
-    settings_ = services_.settings();
+    const auto current = services_.settings();
+    const bool settingsChanged = current.httpPort != settings_.httpPort || current.fastcgiPort != settings_.fastcgiPort ||
+        current.mysqlPort != settings_.mysqlPort || current.web != settings_.web;
+    settings_ = current;
+    if (settingsChanged) showSettingsValues();
     items_.clear();
     const auto names = services_.serviceNames();
     for (const auto& runtime : runtimes) {
@@ -376,17 +414,12 @@ void Dashboard::refresh() {
     for (const auto& s : sites_) {
         Item item;
         item.site = true;
-        item.key = L"site/" + s.domain;
-        const std::wstring leaf = s.directory.filename().wstring();
-        item.phpMyAdmin = leaf.size() == 10 &&
-            CompareStringOrdinal(leaf.data(), static_cast<int>(leaf.size()), L"phpmyadmin", 10, TRUE) == CSTR_EQUAL &&
-            std::filesystem::is_regular_file(s.directory / L"index.php");
-        item.name = item.phpMyAdmin ? L"phpMyAdmin" : s.name;
+        item.key = s.phpMyAdmin ? L"tool/phpmyadmin" : L"site/" + s.domain;
+        item.phpMyAdmin = s.phpMyAdmin;
+        item.name = s.name;
         item.type = item.phpMyAdmin ? L"Database manager" :
             s.documentRoot == s.directory ? L"Project" : L"Public folder";
-        item.address = item.phpMyAdmin
-            ? L"localhost:" + to_wstring(settings_.httpPort) + L"/phpmyadmin"
-            : s.domain + L":" + to_wstring(settings_.httpPort);
+        item.address = ConfigManager::siteAddress(s, settings_.httpPort);
         item.directory = s.directory;
         items_.push_back(std::move(item));
     }
@@ -607,23 +640,30 @@ void Dashboard::paint() {
     tool(box(w - 37, controlTop, controlSize, controlSize), {Action::Close}, L"\uE8BB", true, false, windowIcon);
 
     const wstring summary = to_wstring(running) + L" of " + to_wstring(total) + L" running";
-    const wstring projects = to_wstring(sites_.size()) + (sites_.size() == 1 ? L" site" : L" sites");
+    const auto projectCount = std::count_if(sites_.begin(), sites_.end(), [](const auto& site) { return !site.phpMyAdmin; });
+    const wstring projects = to_wstring(projectCount) + (projectCount == 1 ? L" site" : L" sites");
     if (settings) {
-        g.label(box(left, bar + 14, 350, 32), L"Local environment", p.ink, title);
-        const wstring values[] = {L"." + settings_.tld, to_wstring(settings_.httpPort),
-                                  to_wstring(settings_.fastcgiPort), settings_.autoStart ? L"On" : L"Off"};
-        constexpr const wchar_t* names[] = {L"Site domain", L"HTTP port", L"FastCGI port",
-                                            L"Start services on launch"};
-        for (int i = 0; i < 4; ++i) {
-            const int y = bar + 58 + i * 40;
-            g.label(box(left, y, 224, 40), names[i], p.ink);
-            g.label(box(left + 226, y, edge - left - 226, 40), values[i], p.muted, regular,
-                    DWRITE_TEXT_ALIGNMENT_TRAILING);
-            rule(left, y + 39, edge - left);
+        g.label(box(left, bar + 8, 350, 32), L"Local environment", p.ink, title);
+        const auto environment = L"." + settings_.tld + (settings_.autoStart ? L"   ·   Auto start on" : L"   ·   Auto start off");
+        g.label(box(left + 360, bar + 8, edge - left - 360, 32), environment, p.muted, captionFont,
+            DWRITE_TEXT_ALIGNMENT_TRAILING);
+        for (int i = 0; i < int(std::size(settingLabels)); ++i) {
+            const int y = settingsTop + i * settingsRow;
+            g.label(box(left, y, 340, settingsRow), settingLabels[i], p.ink);
+            const auto field = box(edge - settingsFieldWidth - 8, y + 3, settingsFieldWidth + 8, 27);
+            g.fill(field, p.field, 5);
+            rule(left, y + settingsRow - 1, edge - left);
         }
-        g.label(box(left, bar + 228, edge - left, 30), L"Edit yeet.ini and reopen Yeet to apply changes.", p.muted);
-        button(box(left, bar + 269, 136, 32), {Action::Folder, 3}, L"Open yeet.ini", true, !busy_);
-        button(box(left + 147, bar + 269, 108, 32), {Action::Folder, 2}, L"Open logs");
+        const int logY = settingsTop + int(settingsEdits_.size()) * settingsRow;
+        g.label(box(left, logY, 340, settingsRow), L"Nginx access log", p.ink);
+        button(box(edge - 96, logY + 3, 96, 27), {Action::ToggleAccessLog}, accessLogEdit_ ? L"On" : L"Off",
+            accessLogEdit_, !busy_);
+        g.label(box(left, logY + 33, edge - left, 23), L"Stop the affected services before saving changes.", p.muted, captionFont);
+        const int buttonY = logY + 59;
+        button(box(left, buttonY, 136, 32), {Action::Folder, 3}, L"Open yeet.ini", false, !busy_);
+        button(box(left + 147, buttonY, 108, 32), {Action::Folder, 2}, L"Open logs");
+        button(box(edge - 132, buttonY, 132, 32), {Action::SaveSettings},
+            savingSettings_ ? L"Saving…" : L"Save settings", true, !busy_, savingSettings_);
         const wstring boldCredit = L"Yeet v" YEET_VERSION;
         const wstring credit = boldCredit + L" by Timothy Juwono";
         ComPtr<IDWriteTextLayout> creditLayout;
@@ -631,7 +671,7 @@ void Dashboard::paint() {
                 g.fonts[regular].Get(), float(edge - left), 30.0f, creditLayout.GetAddressOf()))) {
             const DWRITE_TEXT_RANGE boldRange{0, UINT32(boldCredit.size())};
             if (SUCCEEDED(creditLayout->SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, boldRange)))
-                g.canvas->DrawTextLayout(D2D1::Point2F(float(left), float(bar + 315)), creditLayout.Get(),
+                g.canvas->DrawTextLayout(D2D1::Point2F(float(left), float(buttonY + 32)), creditLayout.Get(),
                                          g.ink(p.muted), D2D1_DRAW_TEXT_OPTIONS_CLIP);
         }
     } else {
@@ -643,7 +683,11 @@ void Dashboard::paint() {
         } else {
             g.label(box(left, y, edge - left - 221, 64), page_ == Page::Databases ? L"Database servers" : summary,
                     p.ink, medium);
-            if (page_ != Page::Databases) {
+            if (page_ == Page::Databases) {
+                const auto databaseTool = std::find_if(sites_.begin(), sites_.end(), [](const auto& site) { return site.phpMyAdmin; });
+                if (databaseTool != sites_.end())
+                    button(box(edge - 137, y + 16, 137, 31), {Action::Open, -1}, L"Open phpMyAdmin", true);
+            } else {
                 button(box(edge - 215, y + 16, 104, 31), {Action::StopAll},
                        all && progress_ == L"Stopping" ? L"Stopping…" : L"Stop all", false, !busy_ && running > 0,
                        all && progress_ == L"Stopping");
@@ -684,7 +728,7 @@ void Dashboard::paint() {
             } else {
                 g.label(box(version, ry, port - version - 4, rh), item.version, p.muted);
                 g.label(box(port, ry, status - port - 2, rh), item.port, p.muted);
-                const bool pending = busy_ && (all || busyService_ == item.key);
+                const bool pending = busy_ && !savingSettings_ && (all || busyService_ == item.key);
                 if (pending)
                     g.spin(status + 6, ry + 22);
                 else
@@ -788,7 +832,7 @@ void Dashboard::paint() {
                 g.center(box(x, bar, width, h - bar - footer), L"No selection", p.muted);
             else {
                 const auto& item = *selected;
-                const bool pending = busy_ && !sites && (all || busyService_ == item.key);
+                const bool pending = busy_ && !sites && !savingSettings_ && (all || busyService_ == item.key);
                 g.tile(x, bar + 24, 48, item);
                 g.label(box(x, bar + 81, width, 30), item.name, p.ink, title);
                 g.label(box(x, bar + 111, width, 22), item.type, p.muted);
@@ -805,7 +849,7 @@ void Dashboard::paint() {
                     g.label(box(x, line + 25, width, 30), item.address, p.ink);
                     line += 65;
                     g.label(box(x, line, width, 28), L"Folder", p.muted, captionFont);
-                    g.label(box(x, line + 24, width, 30), L"www\\" + item.name, p.ink);
+                    g.label(box(x, line + 24, width, 30), L"www\\" + item.directory.filename().wstring(), p.ink);
                     line += 73;
                     button(box(x, line, width, 32), {Action::Open, selectedIndex}, L"Open in browser", true);
                 } else {
@@ -920,6 +964,23 @@ void Dashboard::activate(Target t) {
     case Action::Folder:
         open((root_ / (i == 3 ? L"yeet.ini" : locations[i])).wstring());
         return;
+    case Action::SaveSettings:
+        saveSettings();
+        return;
+    case Action::ToggleAccessLog:
+        if (!busy_) {
+            accessLogEdit_ = !accessLogEdit_;
+            invalidate();
+        }
+        return;
+    case Action::Open:
+        if (i == -1) {
+            const auto databaseTool = std::find_if(sites_.begin(), sites_.end(), [](const auto& site) { return site.phpMyAdmin; });
+            if (databaseTool != sites_.end())
+                open(L"http://" + ConfigManager::siteAddress(*databaseTool, settings_.httpPort) + L"/");
+            return;
+        }
+        break;
     case Action::Refresh:
         refresh();
         return;
@@ -1022,38 +1083,88 @@ void Dashboard::menu(int row, POINT screen) {
         beginOperation(Operation::Restart, item.key, versions[choice - 100].version);
 }
 
-void Dashboard::beginOperation(Operation operation, wstring service, wstring version) {
-    if (busy_)
+bool Dashboard::settingsEdit(HWND control) const noexcept {
+    return control && std::find(settingsEdits_.begin(), settingsEdits_.end(), control) != settingsEdits_.end();
+}
+
+void Dashboard::showSettingsValues() {
+    const unsigned values[] = {settings_.httpPort, settings_.fastcgiPort, settings_.mysqlPort, settings_.web.maxBodyMb,
+        settings_.web.fastcgiReadTimeout, settings_.web.phpWorkers};
+    for (size_t i = 0; i < settingsEdits_.size(); ++i)
+        SetWindowTextW(settingsEdits_[i], to_wstring(values[i]).c_str());
+    accessLogEdit_ = settings_.web.accessLog;
+}
+
+void Dashboard::updateSettingsControls() {
+    const bool visible = page_ == Page::Settings;
+    for (HWND edit : settingsEdits_) {
+        SendMessageW(edit, EM_SETREADONLY, busy_, 0);
+        ShowWindow(edit, visible ? SW_SHOWNA : SW_HIDE);
+    }
+}
+
+void Dashboard::saveSettings() {
+    if (busy_ || page_ != Page::Settings) return;
+    auto requested = settings_;
+    const auto read = [this](size_t index, unsigned maximum) {
+        wchar_t text[8]{};
+        GetWindowTextW(settingsEdits_[index], text, static_cast<int>(std::size(text)));
+        return parseSettingNumber(text, settingLabels[index], 1, maximum);
+    };
+    try {
+        requested.httpPort = static_cast<unsigned short>(read(0, 65535));
+        requested.fastcgiPort = static_cast<unsigned short>(read(1, 65535));
+        requested.mysqlPort = static_cast<unsigned short>(read(2, 65535));
+        requested.web.maxBodyMb = read(3, 2048);
+        requested.web.fastcgiReadTimeout = read(4, 3600);
+        requested.web.phpWorkers = read(5, 8);
+    } catch (const ConfigError& error) {
+        MessageBoxW(window_, error.message.c_str(), L"Yeet Settings", MB_OK | MB_ICONWARNING);
         return;
+    }
+    requested.web.accessLog = accessLogEdit_;
+    savingSettings_ = true;
+    runOperation(L"Saving settings…", [this, requested] { return services_.saveSettings(requested); });
+}
+
+void Dashboard::beginOperation(Operation operation, wstring service, wstring version) {
+    if (busy_) return;
     progress_ = !version.empty()                ? L"Switching"
                 : operation == Operation::Start ? L"Starting"
                 : operation == Operation::Stop  ? L"Stopping"
                                                 : L"Restarting";
     busyService_ = service;
+    auto work = [this, operation, service, version] {
+        return version.empty() ? services_.command(operation, service) : services_.switchVersion(service, version);
+    };
+    runOperation(progress_ + L" " + (service.empty() ? L"services" : service) + L"…", std::move(work));
+}
+
+void Dashboard::runOperation(wstring message, std::function<ServiceResult()> work) {
     report_.clear();
-    message_ = progress_ + L" " + (service.empty() ? L"services" : service) + L"…";
+    message_ = std::move(message);
     busy_ = true;
+    updateSettingsControls();
     SetTimer(window_, spinner, 80, nullptr);
     invalidate();
     const HWND hwnd = window_;
     try {
-        operationThread_ = std::thread([this, operation, service, version, hwnd] {
+        operationThread_ = std::thread([this, hwnd, work = std::move(work)] {
             try {
-                result_ = version.empty() ? services_.command(operation, service)
-                                          : services_.switchVersion(service, version);
+                result_ = work();
             } catch (...) {
-                result_ = {1, L"Yeet could not complete the service operation."};
+                result_ = {1, L"Yeet could not complete the operation."};
             }
             PostMessageW(hwnd, finished, 0, 0);
         });
     } catch (...) {
-        busy_ = false;
+        busy_ = savingSettings_ = false;
+        updateSettingsControls();
         KillTimer(window_, spinner);
         message_ = L"Could not start the service worker.";
         invalidate();
     }
 }
-
 void Dashboard::waitForOperation() {
     if (operationThread_.joinable())
         operationThread_.join();
@@ -1065,15 +1176,25 @@ void Dashboard::finishOperation() {
     waitForOperation();
     KillTimer(window_, spinner);
     busy_ = false;
+    const bool savedSettings = savingSettings_;
+    savingSettings_ = false;
+    updateSettingsControls();
     report_ = std::move(result_.message);
     message_ = result_.exitCode ? L"Action failed   ·   Show details" : L"Done   ·   Show details";
     if (notificationWindow_)
         PostMessageW(notificationWindow_, dashboardOperationFinishedMessage, 0, 0);
     refresh();
+    if (savedSettings && result_.exitCode)
+        MessageBoxW(window_, report_.c_str(), L"Yeet Settings", MB_OK | MB_ICONWARNING);
+    else if (savedSettings) {
+        showSettingsValues();
+        message_ = report_;
+        invalidate();
+    }
 }
 
 bool Dashboard::translate(const MSG& msg) {
-    if (!window_ || (msg.hwnd != window_ && msg.hwnd != search_))
+    if (!window_ || (msg.hwnd != window_ && msg.hwnd != search_ && !settingsEdit(msg.hwnd)))
         return false;
     if (msg.message != WM_KEYDOWN && msg.message != WM_SYSKEYDOWN)
         return false;
@@ -1090,6 +1211,23 @@ bool Dashboard::translate(const MSG& msg) {
         activate({Action::Clear});
         return true;
     }
+    if (page_ == Page::Settings) {
+        if ((GetKeyState(VK_CONTROL) < 0 && key == 'S') || (key == VK_RETURN && settingsEdit(msg.hwnd))) {
+            saveSettings();
+            return true;
+        }
+        if (key == VK_TAB && !busy_) {
+            const auto current = std::find(settingsEdits_.begin(), settingsEdits_.end(), msg.hwnd);
+            const bool backward = GetKeyState(VK_SHIFT) < 0;
+            const auto index = current == settingsEdits_.end() ? (backward ? settingsEdits_.size() - 1 : 0)
+                : (static_cast<size_t>(current - settingsEdits_.begin()) + settingsEdits_.size() +
+                    (backward ? settingsEdits_.size() - 1 : 1)) % settingsEdits_.size();
+            SetFocus(settingsEdits_[index]);
+            SendMessageW(settingsEdits_[index], EM_SETSEL, 0, -1);
+            return true;
+        }
+        if (settingsEdit(msg.hwnd)) return false;
+    }
     if (msg.hwnd == search_) {
         if (key == VK_RETURN || key == VK_DOWN || key == VK_TAB) {
             SetFocus(window_);
@@ -1097,7 +1235,7 @@ bool Dashboard::translate(const MSG& msg) {
         }
         return false;
     }
-    if (key == VK_TAB) {
+    if (key == VK_TAB && page_ != Page::Settings) {
         activate({Action::Search});
         return true;
     }
@@ -1194,6 +1332,9 @@ LRESULT Dashboard::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_ERASEBKGND:
         return 1;
+    case WM_CTLCOLORSTATIC:
+        if (!settingsEdit(reinterpret_cast<HWND>(lp))) break;
+        [[fallthrough]];
     case WM_CTLCOLOREDIT: {
         HDC dc = reinterpret_cast<HDC>(wp);
         SetTextColor(dc, rgb(graphics_->p.ink));
@@ -1360,6 +1501,7 @@ LRESULT Dashboard::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_NCDESTROY:
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         window_ = search_ = nullptr;
+        settingsEdits_.fill(nullptr);
         break;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);

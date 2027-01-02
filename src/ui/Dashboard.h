@@ -1,6 +1,8 @@
 #pragma once
 #include "../core/ConfigManager.h"
 #include "../core/ServiceManager.h"
+#include <array>
+#include <functional>
 #include <memory>
 #include <thread>
 
@@ -15,6 +17,7 @@ class Dashboard {
     Dashboard& operator=(const Dashboard&) = delete;
 
     bool show();
+    bool showServiceSettings(std::wstring_view service);
     void refresh();
     void refreshLogs();
     void setSites(std::vector<ProjectSite> sites);
@@ -55,7 +58,9 @@ class Dashboard {
         Scroll,
         LogScroll,
         ResizeLog,
-        Report
+        Report,
+        SaveSettings,
+        ToggleAccessLog
     };
     struct Target {
         Action action = Action::None;
@@ -94,11 +99,18 @@ class Dashboard {
     void open(const std::wstring& path);
     void beginOperation(Operation operation, std::wstring service, std::wstring version = {});
     void finishOperation();
+    void runOperation(std::wstring message, std::function<ServiceResult()> work);
+    void saveSettings();
+    void showSettingsValues();
+    void updateSettingsControls();
+    bool settingsEdit(HWND control) const noexcept;
 
     HINSTANCE instance_;
     ServiceManager& services_;
     HWND window_ = nullptr, notificationWindow_ = nullptr, search_ = nullptr;
     ATOM windowClass_ = 0;
+    std::array<HWND, 6> settingsEdits_{};
+    bool accessLogEdit_ = false;
     HFONT searchFont_ = nullptr;
     HBRUSH searchBrush_ = nullptr;
     UINT dpi_ = 96;
@@ -118,7 +130,7 @@ class Dashboard {
     int first_ = 0, wheel_ = 0, dragOffset_ = 0, activityHeight_ = 142;
     int logFirst_ = 0, logWheel_ = 0, logDragOffset_ = 0;
     float logScrollPosition_ = 0.0f;
-    bool busy_ = false;
+    bool busy_ = false, savingSettings_ = false;
     std::wstring busyService_, progress_;
     std::thread operationThread_;
     ServiceResult result_{};

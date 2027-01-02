@@ -22,6 +22,7 @@ private:
     void removeIcon() noexcept;
     void showMenu(HWND window);
     void showResult(HWND window, ServiceResult result) const;
+    void refreshSites();
 
     HINSTANCE instance_;
     ServiceManager& services_;

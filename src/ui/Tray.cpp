@@ -13,12 +13,14 @@ constexpr UINT trayMessage = WM_APP + 1;
 constexpr UINT openDashboardMessage = WM_APP + 4;
 constexpr UINT siteChangedMessage = WM_APP + 2;
 constexpr UINT serviceExitMessage = WM_APP + 3;
+constexpr UINT_PTR rotateLogTimer = 1;
 constexpr UINT exitCommand = 1004;
 constexpr UINT openWwwCommand = 1006;
 constexpr UINT updateHostsCommand = 1007;
 constexpr UINT quickSiteCommand = 2000;
 constexpr UINT serviceActionCommand = 3000;
 constexpr UINT versionActionCommand = 10000;
+constexpr UINT serviceSettingsCommand = 15000;
 constexpr UINT rescanCommand = 1008;
 constexpr UINT openConfigCommand = 1009;
 constexpr UINT openLogsCommand = 1010;
@@ -30,13 +32,6 @@ void reportError(HWND window, const wchar_t* operation, DWORD code) {
     MessageBoxW(window, text.c_str(), L"Yeet", MB_OK | MB_ICONERROR);
 }
 
-bool isPhpMyAdminSite(const ProjectSite& site) {
-    const auto name = site.directory.filename().wstring();
-    std::error_code error;
-    return name.size() == 10 &&
-        CompareStringOrdinal(name.data(), static_cast<int>(name.size()), L"phpmyadmin", 10, TRUE) == CSTR_EQUAL &&
-        std::filesystem::is_regular_file(site.directory / L"index.php", error);
-}
 } // namespace
 
 Tray::Tray(HINSTANCE instance, ServiceManager& services) noexcept
@@ -105,11 +100,11 @@ int Tray::run() {
         const auto appDirectory = std::filesystem::path(std::wstring_view(module, moduleLength)).parent_path();
         std::error_code ignored;
         std::filesystem::create_directories(appDirectory / L"www", ignored);
-        dashboard_.setSites(ConfigManager::rescan(appDirectory, services_.settings().httpPort,
-            services_.settings().fastcgiPort, services_.settings().tld));
+        refreshSites();
         DWORD watchError = 0;
         watcher_.start(appDirectory / L"www", [window = window_] { PostMessageW(window, siteChangedMessage, 0, 0); }, watchError);
     }
+    SetTimer(window_, rotateLogTimer, 8000, nullptr);
     logEvent(L"[INFO] Yeet tray is ready.");
     if (services_.settings().autoStart) showResult(window_, services_.startAll());
     if (!dashboard_.show()) reportError(window_, L"Could not open the Yeet dashboard.", GetLastError());
@@ -170,12 +165,11 @@ void Tray::showMenu(HWND window) {
     std::vector<ProjectSite> sites;
     const auto appDirectory = moduleLength && moduleLength < std::size(module)
         ? std::filesystem::path(std::wstring_view(module, moduleLength)).parent_path() : std::filesystem::path{};
-    if (!appDirectory.empty()) sites = ConfigManager::rescan(appDirectory, services_.settings().httpPort,
-        services_.settings().fastcgiPort, services_.settings().tld);
+    if (!appDirectory.empty()) sites = ConfigManager::discover(appDirectory, services_.settings().tld);
     UniqueMenu quickSites(CreatePopupMenu());
     if (quickSites && sites.empty()) AppendMenuW(quickSites.get(), MF_STRING | MF_GRAYED, 0, L"No project folders detected");
     for (size_t index = 0; quickSites && index < sites.size() && index < 500; ++index) {
-        const auto label = isPhpMyAdminSite(sites[index]) ? std::wstring(L"phpMyAdmin") : sites[index].domain;
+        const auto label = sites[index].phpMyAdmin ? sites[index].name : sites[index].domain;
         AppendMenuW(quickSites.get(), MF_STRING, quickSiteCommand + static_cast<UINT>(index), label.c_str());
     }
     struct Action { UINT id; Operation operation; std::wstring service; };
@@ -190,6 +184,8 @@ void Tray::showMenu(HWND window) {
     };
     struct VersionChoice { UINT id; std::wstring service, version; };
     std::vector<VersionChoice> versions;
+    struct ServiceSettingsChoice { UINT id; std::wstring service; };
+    std::vector<ServiceSettingsChoice> serviceSettings;
     UINT nextVersion = versionActionCommand;
     const auto appendVersions = [&](HMENU target, const std::vector<const wchar_t*>& names, const wchar_t* emptyLabel) {
         bool found = false;
@@ -238,6 +234,12 @@ void Tray::showMenu(HWND window) {
             return;
         }
         versionMenu.release();
+        const UINT settingsId = serviceSettingsCommand + static_cast<UINT>(serviceSettings.size());
+        if (!AppendMenuW(submenu.get(), MF_STRING, settingsId, L"Settings...")) {
+            reportError(window, L"Could not add Yeet service settings.", GetLastError());
+            return;
+        }
+        serviceSettings.push_back({settingsId, service.key});
         if (!AppendMenuW(servicesMenu.get(), MF_POPUP, reinterpret_cast<UINT_PTR>(submenu.get()), service.label)) {
             reportError(window, L"Could not add a Yeet service submenu.", GetLastError());
             return;
@@ -297,8 +299,7 @@ void Tray::showMenu(HWND window) {
     case rescanCommand: {
         const auto registry = services_.rescan();
         if (registry.exitCode) { showResult(window, registry); break; }
-        if (!appDirectory.empty()) dashboard_.setSites(ConfigManager::rescan(appDirectory, services_.settings().httpPort,
-            services_.settings().fastcgiPort, services_.settings().tld));
+        refreshSites();
         const auto reload = services_.reloadNginx();
         showResult(window, {reload.exitCode, registry.message + L"\n" + reload.message});
         break;
@@ -339,18 +340,30 @@ void Tray::showMenu(HWND window) {
         dashboard_.refresh();
         break;
     }
+    for (const auto& setting : serviceSettings) if (command == setting.id) {
+        if (!dashboard_.showServiceSettings(setting.service))
+            reportError(window, L"Could not open Yeet service settings.", GetLastError());
+        break;
+    }
     if (command >= quickSiteCommand && command < quickSiteCommand + sites.size()) {
         const auto& site = sites[command - quickSiteCommand];
-        const auto url = isPhpMyAdminSite(site)
-            ? L"http://localhost:" + std::to_wstring(services_.settings().httpPort) + L"/phpmyadmin/"
-            : L"http://" + site.domain + L":" + std::to_wstring(services_.settings().httpPort) + L"/";
+        const auto url = L"http://" + ConfigManager::siteAddress(site, services_.settings().httpPort) + L"/";
         if (reinterpret_cast<INT_PTR>(ShellExecuteW(window, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) <= 32)
             MessageBoxW(window, L"Could not open the local project URL.", L"Yeet", MB_OK | MB_ICONWARNING);
     }
 }
 
+void Tray::refreshSites() {
+    try {
+        dashboard_.setSites(ConfigManager::discover(ConfigLoader::defaultPath().parent_path(), services_.settings().tld));
+    } catch (const ConfigError& error) {
+        logEvent(L"[ERROR] " + error.message);
+    }
+}
+
 LRESULT Tray::handleMessage(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
     if (message == dashboardOperationFinishedMessage) {
+        refreshSites();
         if (siteChangePending_) {
             siteChangePending_ = false;
             PostMessageW(window, siteChangedMessage, 0, 0);
@@ -378,15 +391,12 @@ LRESULT Tray::handleMessage(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         const DWORD length = GetModuleFileNameW(nullptr, currentModule, static_cast<DWORD>(std::size(currentModule)));
         if (length && length < std::size(currentModule)) {
             const auto appDirectory = std::filesystem::path(std::wstring_view(currentModule, length)).parent_path();
-            const auto sites = ConfigManager::rescan(appDirectory, services_.settings().httpPort,
-                services_.settings().fastcgiPort, services_.settings().tld);
-            dashboard_.setSites(sites);
-            logEvent(L"[INFO] " + std::to_wstring(sites.size()) + L" sites found in www.");
+            refreshSites();
             const auto reload = services_.reloadNginx();
             icon_.uFlags = NIF_INFO;
             wcscpy_s(icon_.szInfoTitle, L"Yeet sites updated");
-            const std::wstring notice = std::to_wstring(sites.size()) + L" local projects found. " +
-                (reload.exitCode == 0 ? L"Nginx reloaded." : L"Start Nginx or check the generated site config.");
+            const std::wstring notice = reload.exitCode == 0 ? reload.message :
+                L"Check the activity log for the Nginx reload error.";
             wcsncpy_s(icon_.szInfo, notice.c_str(), _TRUNCATE);
             icon_.dwInfoFlags = NIIF_INFO;
             Shell_NotifyIconW(NIM_MODIFY, &icon_);
@@ -405,6 +415,9 @@ LRESULT Tray::handleMessage(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         return 0;
     }
     switch (message) {
+    case WM_TIMER:
+        if (wParam == rotateLogTimer && !dashboard_.busy()) services_.rotateAccessLog();
+        return 0;
     case trayMessage:
         if (HIWORD(lParam) != icon_.uID) return 0;
         if (LOWORD(lParam) == WM_CONTEXTMENU) showMenu(window);
@@ -432,6 +445,7 @@ LRESULT Tray::handleMessage(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         }
         return 0;
     case WM_DESTROY:
+        KillTimer(window, rotateLogTimer);
         watcher_.stop();
         dashboard_.waitForOperation();
         if (!servicesStopped_) {
