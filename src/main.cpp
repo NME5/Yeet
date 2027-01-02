@@ -19,7 +19,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         cliMode = argc > 1;
         if (cliMode) {
             const std::wstring_view command(argv[1]);
-            if (command != L"start" && command != L"stop" && command != L"restart" && command != L"status")
+            const auto isServiceCommand = [](std::wstring_view value) {
+                return value == L"start" || value == L"stop" || value == L"restart" || value == L"status";
+            };
+            if (!isServiceCommand(command) && (argc != 3 || !isServiceCommand(argv[2])))
                 return yeet::runCli(argc, argv, nullptr);
         }
         const auto config = yeet::ConfigLoader::load(yeet::ConfigLoader::defaultPath());

@@ -67,6 +67,9 @@ try {
     $status = Invoke-Cli 'status' 0 'php  stopped'
     if (!$status.Contains('nginx  stopped')) { throw 'Nginx was missing from the dynamic registry.' }
     [void](Invoke-Cli 'status mysql' 2 'Unknown service: mysql' $true)
+    $fakeNginxConfig = Join-Path $nginxDirectory 'conf'
+    New-Item -ItemType Directory -Path $fakeNginxConfig -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $fakeNginxConfig 'nginx.conf'), 'events {}')
     $invalidNginx = Invoke-Cli 'start nginx' 1 'nginx -t' $true
     if ($invalidNginx -notmatch 'Win32 error: (193|216)\b') { throw 'Invalid Nginx image did not fail safely.' }
 
@@ -91,7 +94,7 @@ try {
     if ($versionFailure -notmatch 'Win32 error: (193|216)\b') { throw 'Selected PHP image did not fail safely.' }
 
     [IO.File]::WriteAllText($iniPath, "[app]`ntld=test`nauto_start=0`n[ports]`nhttp=0`n")
-    [void](Invoke-Cli 'status' 1 'Port outside 1-65535' $true)
+    [void](Invoke-Cli 'status' 1 'ports.http must be a whole number from 1 to 65535' $true)
     [IO.File]::WriteAllText($iniPath, "[app]`ntld=test`nauto_start=0`n[ports]`nhttp=8080`nhttps=443`nfastcgi=9000`nmysql=3306`nmariadb=3307`npostgresql=5432`n")
     [void](Invoke-Cli 'status php' 0 'php  stopped')
     Write-Host 'PASS INI validation, dynamic runtimes, natural version selection and port conflict detection'
