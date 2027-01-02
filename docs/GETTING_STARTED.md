@@ -4,7 +4,7 @@ Yeet is a native Windows dashboard, tray app, and CLI for local web development 
 
 ## Install and launch
 
-Download [Yeet Setup for Windows x64](https://github.com/NME5/Yeet/releases/download/v1.0.0/Yeet-Setup-v1.0.0-x64.exe) and run it. The one-file offline setup contains Nginx, PHP, MySQL, and optional phpMyAdmin. Choose an install folder or use the default `C:\Yeet`.
+Download [Yeet Setup for Windows x64](https://github.com/NME5/Yeet/releases/download/v1.1.0/Yeet-Setup-v1.1.0-x64.exe) and run it. The one-file offline setup contains Nginx, PHP, MySQL, and optional phpMyAdmin. Choose an install folder or use the default `C:\Yeet`.
 
 The installer adds the Yeet folder to your user PATH and creates a Desktop shortcut by default. Both options can be unchecked on the component page. Open a new CMD or PowerShell window for the PATH change to take effect. The uninstaller removes the Yeet PATH entry and Desktop shortcut.
 
@@ -44,17 +44,36 @@ Use complete Windows runtime distributions, including their required configurati
 
 ## Nginx and projects
 
-Put each project in an immediate subfolder of `www`. If the project contains `public`, Yeet uses it as the document root. The default local address is `http://localhost:8080`; a project named `demo` is also available at `http://demo.test:8080` after its hosts entry is added.
+Put a project in an immediate subfolder of www. If it has a public directory, Yeet serves files from that directory. Open Sites in the dashboard to see the project address. For example, www\demo opens at http://demo.test:8080 once you add the host entry through the tray menu **Tools → Update .test Hosts (Administrator)**.
 
-Start with [the example Nginx configuration](../resources/nginx.conf.example). Copy it to the selected Nginx runtime's `conf\nginx.conf`, replace `@YEET_WEB_ROOT@` and `@YEET_CONFIG_ROOT@` with absolute Yeet paths, and keep the generated-site include. Use forward slashes in Nginx paths. Keep the HTTP `listen` port in sync with `ports.http` in `yeet.ini`. A normal Nginx distribution also needs files such as `conf\fastcgi_params`.
+Use http://localhost:8080 for the Yeet landing page and localhost tools. Open project folders through their own hostnames. URLs such as http://localhost:8080/demo/ return 404, so they cannot serve the same project's non-public files through a different root.
 
-Yeet writes generated site files to `config\generated\sites`. In the dashboard's Sites page, select a project and choose Open in browser. Use the Hosts tool to add Yeet domains to the Windows hosts file; that helper requests administrator permission only when needed.
+Yeet renders its managed Nginx configuration on start and reload. If you already have a custom nginx.conf, keep its listen ports and FastCGI target in sync manually. The stock Nginx distribution includes conf\fastcgi_params and conf\mime.types, which Yeet uses.
+
+### Project settings
+
+Nginx does not read Apache .htaccess files. For a Yeet-managed site, dotfiles, .lock files, common archives and backups, and folders named config, private, vendor, node_modules or ending in (REFERENCE) are blocked. PHP execution is also blocked in upload, uploads, cache and songs folders. Static files in those upload folders are still reachable. Move sensitive content outside the document root or list the directory in private_dirs if you want to block all of its contents.
+
+To customize a project, create yeet-site.ini in the project root, next to public if present:
+
+'
+$replacement += @'
+
+```ini
+[site]
+private_dirs=config,private,node_modules,vendor,pentanova (REFERENCE)
+no_php_dirs=storage
+front_controller=1
+cross_origin_isolation=0
+```
+
+private_dirs replaces the default list of directory names. no_php_dirs adds to the default PHP execution blocks. Both settings match folder names within the site's document root. Set front_controller=1 to send clean URLs to index.php. Set cross_origin_isolation=1 for COOP/COEP when a project needs SharedArrayBuffer and its subresources support cross-origin isolation.
 
 ## phpMyAdmin
 
-phpMyAdmin is an optional setup component. The installer places version 5.2.3 in `www\phpmyadmin` and creates cookie-auth configuration. After Nginx is configured to serve Yeet's `www` folder and Nginx, PHP, and MySQL are running, open `http://localhost:8080/phpmyadmin`.
+Choose phpMyAdmin in the installer to add it under www\phpmyadmin. Open it from **Sites**, **Databases → Open phpMyAdmin**, or http://localhost:8080/phpmyadmin/. Use the HTTP port shown in Settings if you changed it. Start Nginx, PHP, and MySQL first. The built-in route stays available when you add another project.
 
-The first MySQL start creates a local `root` account without a password. Sign in as root with a blank password for local development, or set a root password/create an application account. The generated phpMyAdmin configuration reads the MySQL port from `yeet.ini`; if you change that port later, update `www\phpmyadmin\config.inc.php` as well.
+A fresh local MySQL instance uses root with a blank password, and the setup-managed phpMyAdmin config signs in automatically. That configuration reads the MySQL port from yeet.ini. If you change the root password or use your own phpMyAdmin config, update its login settings.
 
 ## MySQL first start
 
@@ -66,7 +85,9 @@ Yeet will not initialize a non-empty incomplete data folder because that could o
 
 ## Configuration
 
-Yeet reads `yeet.ini` beside `yeet.exe`. It stores service ports, the local domain suffix, selected runtime versions, and tray auto-start settings. A typical file looks like this:
+Yeet reads `yeet.ini` beside `yeet.exe`. Use **Settings** in the dashboard to edit the Nginx HTTP, PHP FastCGI, and MySQL ports. Stop the affected Yeet services, save, and start them again. Yeet checks changed ports for conflicts before saving. Projects and phpMyAdmin use the new HTTP port, and database clients should use the new MySQL port.
+
+A typical yeet.ini looks like this:
 
 ```ini
 [app]
@@ -80,6 +101,12 @@ mysql=3306
 mariadb=3307
 postgresql=5432
 
+[web]
+max_body_mb=64
+fastcgi_read_timeout=180
+php_workers=2
+access_log=0
+
 [versions]
 nginx=default
 php=default
@@ -88,7 +115,9 @@ mariadb=default
 postgresql=default
 ```
 
-Put a local `php.ini` in the selected PHP runtime folder to configure PHP. PHP FastCGI listens on `127.0.0.1` at the configured `fastcgi` port.
+Put a local `php.ini` in the selected PHP runtime folder to configure PHP. The request body limit includes multipart overhead. FastCGI read timeout is the maximum gap between reads from PHP, so PHP can still enforce a shorter script time limit. When enabled, the Nginx access log goes to logs\nginx-access.log. The dashboard and tray rotate it around 8 MiB with one backup. If you only use the CLI, rotation runs at the next Nginx start.
+
+PHP FastCGI listens on `127.0.0.1` at the configured `fastcgi` port.
 
 ## Build and package
 

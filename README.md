@@ -8,7 +8,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/NME5/Yeet/releases/download/v1.0.0/Yeet-Setup-v1.0.0-x64.exe">Download</a> ·
+  <a href="https://github.com/NME5/Yeet/releases/download/v1.1.0/Yeet-Setup-v1.1.0-x64.exe">Download</a> ·
   <a href="#quick-start">Quick start</a> ·
   <a href="docs/GETTING_STARTED.md">Setup guide</a> ·
   <a href="https://github.com/NME5/Yeet/issues">Issues</a>
@@ -16,7 +16,7 @@
 
 ## Quick start
 
-1. Download and run [Yeet Setup for Windows x64](https://github.com/NME5/Yeet/releases/download/v1.0.0/Yeet-Setup-v1.0.0-x64.exe). Choose an install folder in the wizard. The default is `C:\Yeet`.
+1. Download and run [Yeet Setup for Windows x64](https://github.com/NME5/Yeet/releases/download/v1.1.0/Yeet-Setup-v1.1.0-x64.exe). Choose an install folder in the wizard. The default is `C:\Yeet`.
 2. The one-file offline setup includes Nginx, PHP, and MySQL. You can select phpMyAdmin as an optional component.
 3. Open a new CMD or PowerShell window. Run `yeet` with no arguments to open the dashboard and tray app.
 
