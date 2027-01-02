@@ -113,12 +113,10 @@ try {
     $sourceNginxConfig = Join-Path ([IO.Path]::GetDirectoryName($sourceNginx)) 'conf\fastcgi_params'
     Copy-Item -LiteralPath $sourceNginxConfig -Destination (Join-Path $runtime 'conf')
     New-Item -ItemType Directory -Path (Join-Path $testRoot 'www') | Out-Null
-    $sample = Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\resources\nginx.conf.example') -Raw
-    $sample = $sample.Replace('@YEET_WEB_ROOT@', (Join-Path $testRoot 'www').Replace('\', '/'))
-    $sample = $sample.Replace('@YEET_CONFIG_ROOT@', (Join-Path $testRoot 'config').Replace('\', '/'))
-    $sample = $sample.Replace('@YEET_HTTP_PORT@', [string]$port)
-    $sample = $sample.Replace('@YEET_FASTCGI_PORT@', '9000')
-    [IO.File]::WriteAllText($configPath, $sample)
+    New-Item -ItemType Directory -Path (Join-Path $testRoot 'resources'), (Join-Path $testRoot 'config\templates') | Out-Null
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot '..\resources\nginx.conf.example') -Destination (Join-Path $testRoot 'resources')
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot '..\config\templates\site.conf.tpl') -Destination (Join-Path $testRoot 'config\templates')
+    [IO.File]::WriteAllText($configPath, '# Yeet-managed configuration')
     [void](Invoke-Yeet 'start' 0 'nginx started')
     [void](Invoke-Yeet 'stop' 0 'stopped gracefully')
     Write-Host 'PASS real Nginx lifecycle, HTTP, configuration failure, occupied port, duplicate start, foreign working directory and FastCGI sample syntax (not PHP execution)'

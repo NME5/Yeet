@@ -15,14 +15,15 @@ public:
     explicit ServiceRuntime(const ServiceConfig& config, bool killOnJobClose = false);
     ~ServiceRuntime();
     const ServiceConfig& config() const noexcept { return config_; }
-    ServiceResult execute(Operation operation);
+    ServiceResult execute(Operation operation, const AppSettings& settings);
     bool setCrashCleanup(bool enabled) noexcept;
+    void rotateAccessLog();
     void setNotificationWindow(HWND window) noexcept;
 
 private:
     ServiceResult executePhp(Operation operation);
     ServiceResult executeDatabase(Operation operation);
-    ServiceResult executeNginx(Operation operation);
+    ServiceResult executeNginx(Operation operation, const AppSettings& settings);
     void refreshProcessWait() noexcept;
     static void CALLBACK processExited(void* context, BOOLEAN timedOut) noexcept;
     UniqueHandle acquireState(DWORD& error) const;

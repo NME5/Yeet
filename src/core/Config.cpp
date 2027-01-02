@@ -3,6 +3,15 @@
 #include <windows.h>
 
 namespace yeet {
+unsigned parseSettingNumber(std::wstring_view text, const std::wstring& label, unsigned minimum, unsigned maximum) {
+    unsigned number = 0;
+    if (!text.empty() && text.size() <= 5 && text.find_first_not_of(L"0123456789") == std::wstring_view::npos) {
+        for (const wchar_t c : text) number = number * 10 + static_cast<unsigned>(c - L'0');
+        if (number >= minimum && number <= maximum) return number;
+    }
+    throw ConfigError{label + L" must be a whole number from " + std::to_wstring(minimum) +
+        L" to " + std::to_wstring(maximum) + L"."};
+}
 std::filesystem::path ConfigLoader::defaultPath() {
     std::wstring module(32768, L'\0');
     const DWORD size = GetModuleFileNameW(nullptr, module.data(), static_cast<DWORD>(module.size()));

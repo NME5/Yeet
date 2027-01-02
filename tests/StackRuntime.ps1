@@ -72,14 +72,13 @@ try {
     Copy-Item -LiteralPath (Join-Path $sourceNginx 'conf\mime.types') -Destination (Join-Path $nginx 'conf')
     $ini = Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\yeet.ini') -Raw
     $ini = $ini.Replace('http=8080', "http=$httpPort").Replace('fastcgi=9000', "fastcgi=$fastcgiPort")
+    New-Item -ItemType Directory -Path (Join-Path $root 'resources') -Force | Out-Null
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot '..\resources\nginx.conf.example') -Destination (Join-Path $root 'resources')
+    New-Item -ItemType Directory -Path (Join-Path $root 'config\templates') -Force | Out-Null
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot '..\config\templates\site.conf.tpl') -Destination (Join-Path $root 'config\templates')
+    # This lifecycle test terminates the parent PID intentionally. Parallelism and job cleanup are checked separately.
+    $ini = $ini.Replace('php_workers=2', 'php_workers=1')
     [IO.File]::WriteAllText((Join-Path $root 'yeet.ini'), $ini)
-    $nginxTemplate = Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\resources\nginx.conf.example') -Raw
-    $webRoot = (Join-Path $root 'www').Replace('\', '/')
-    $configRoot = (Join-Path $root 'config').Replace('\', '/')
-    $nginxConfig = $nginxTemplate.Replace('@YEET_WEB_ROOT@', $webRoot).Replace('@YEET_CONFIG_ROOT@', $configRoot)
-    $nginxConfig = $nginxConfig.Replace('@YEET_HTTP_PORT@', [string]$httpPort)
-    $nginxConfig = $nginxConfig.Replace('@YEET_FASTCGI_PORT@', [string]$fastcgiPort)
-    [IO.File]::WriteAllText((Join-Path $nginx 'conf\nginx.conf'), $nginxConfig)
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot '..\www\index.php') -Destination (Join-Path $root 'www')
     # Use isolated loopback ports; never stop an unrelated listener.
     $start = Run 'start' 0 'nginx started'

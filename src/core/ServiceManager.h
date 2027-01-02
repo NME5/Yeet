@@ -19,9 +19,13 @@ public:
     std::vector<ServiceConfig> availableVersions(const std::wstring& service) const;
     ServiceResult switchVersion(const std::wstring& service, const std::wstring& version);
     ServiceResult rescan();
+    ServiceResult saveSettings(const AppSettings& requested);
+    void rotateAccessLog();
     ServiceResult shutdown();
     void setNotificationWindow(HWND window) noexcept;
 private:
+    std::wstring checkSettingsChange(const AppConfig& updated);
+    void applySettings(AppConfig updated, const std::filesystem::path& stagedIni = {});
     struct Entry { std::wstring name; std::unique_ptr<ServiceRuntime> runtime; };
     std::vector<Entry> services_; // Database services, PHP, then Nginx.
     AppSettings settings_;

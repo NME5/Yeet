@@ -17,6 +17,9 @@ public:
     bool verifyStarted(Process& master, std::wstring& message) const;
     bool stop(Process& master, std::wstring& message) const;
     bool reload(std::wstring& message) const;
+    void prepareConfig(const std::filesystem::path& root, const AppSettings& settings, bool running) const;
+    bool accessLogNeedsRotation() const noexcept;
+    void rotateAccessLog(Process* master) const;
     bool removePid(DWORD expectedPid, std::wstring& message) const;
     bool pidFileAbsent(DWORD& error) const noexcept;
     std::wstring diagnostic(const std::wstring& message) const;
@@ -28,6 +31,7 @@ private:
     std::wstring executable_;
     std::wstring pidPath_;
     std::wstring extraArguments_;
+    std::filesystem::path accessLog_;
 };
 
 } // namespace yeet

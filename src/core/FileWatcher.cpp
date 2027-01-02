@@ -43,7 +43,8 @@ bool FileWatcher::start(const std::filesystem::path& directory, std::function<vo
                 operation.hEvent = changeEvent.get();
                 ResetEvent(changeEvent.get());
                 if (!ReadDirectoryChangesW(watchedDirectory.get(), buffer.data(), static_cast<DWORD>(buffer.size()),
-                    TRUE, FILE_NOTIFY_CHANGE_DIR_NAME, nullptr, &operation, nullptr) &&
+                    TRUE, FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE,
+                    nullptr, &operation, nullptr) &&
                     GetLastError() != ERROR_IO_PENDING) return;
 
                 for (;;) {
@@ -65,7 +66,6 @@ bool FileWatcher::start(const std::filesystem::path& directory, std::function<vo
                         if (pendingNotification) {
                             try { changed(); } catch (...) { }
                             pendingNotification = false;
-                            break;
                         }
                         continue;
                     }
@@ -98,8 +98,15 @@ bool FileWatcher::start(const std::filesystem::path& directory, std::function<vo
                                 if (end == std::wstring::npos) break;
                                 begin = end + 1;
                             }
-                            if (directoryAction && !ignored)
-                                candidate = true;
+                            // Only top-level directory names, document roots and tool/config files change site routes.
+                            if (!ignored) {
+                                const auto separator = name.find(L'\\');
+                                const auto leaf = separator == std::wstring::npos ? std::wstring_view{} :
+                                    std::wstring_view(name).substr(separator + 1);
+                                if ((directoryAction && (separator == std::wstring::npos || leaf == L"public")) ||
+                                    leaf == L"yeet-site.ini" || name == L"phpmyadmin\\index.php")
+                                    candidate = true;
+                            }
                             if (!item->NextEntryOffset) break;
                             if (item->NextEntryOffset > remaining) break;
                             remaining -= item->NextEntryOffset;

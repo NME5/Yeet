@@ -1,4 +1,6 @@
 #include "NginxService.h"
+#include "ConfigManager.h"
+#include "Log.h"
 
 #include <limits>
 
@@ -15,7 +17,8 @@ std::wstring failure(const std::wstring& operation, DWORD error) {
 
 NginxService::NginxService(const ServiceConfig& config)
     : directory_(config.workingDirectory), executable_(config.executable),
-      pidPath_(directory_ + L"\\logs\\yeet-nginx.pid"), extraArguments_(config.arguments) {}
+      pidPath_(directory_ + L"\\logs\\yeet-nginx.pid"), extraArguments_(config.arguments),
+      accessLog_(ConfigLoader::defaultPath().parent_path() / L"logs/nginx-access.log") {}
 
 std::wstring NginxService::arguments() const {
     // Relative paths are resolved from our explicit working directory. A global
@@ -127,7 +130,7 @@ bool NginxService::prepareStart(std::wstring& message) const {
         nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
     if (!checked) {
         error = GetLastError();
-        if (error == ERROR_FILE_NOT_FOUND) return valid;
+        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) return valid;
     } else {
         LARGE_INTEGER size{};
         FILE_DISPOSITION_INFO deletion{TRUE};
@@ -226,9 +229,65 @@ bool NginxService::stop(Process& master, std::wstring& message) const {
     return true;
 }
 
+void NginxService::prepareConfig(const std::filesystem::path& root, const AppSettings& settings, bool running) const {
+    const bool managed = ConfigManager::prepareNginx(root, directory_, settings, false,
+        [this](const std::filesystem::path& candidate) {
+            Process check;
+            const auto prefix = std::filesystem::path(directory_).generic_wstring() + L"/";
+            const auto args = L"-p \"" + prefix + L"\" -c \"" + candidate.generic_wstring() +
+                L"\" -e logs/yeet-nginx-error.log -g \"pid logs/yeet-nginx-test.pid;\" " + extraArguments_ + L" -t";
+            DWORD error = 0;
+            if (!check.start(executable_, args, directory_, error))
+                throw ConfigError{failure(L"Could not start Nginx configuration check.", error)};
+            DWORD code = 0;
+            if (!check.waitForExit(commandTimeout, code, error)) {
+                DWORD ignored = 0;
+                check.stop(commandTimeout, ignored);
+                throw ConfigError{diagnostic(failure(L"Nginx configuration check did not finish.", error))};
+            }
+            if (code != 0) throw ConfigError{diagnostic(L"The generated Nginx configuration failed validation.")};
+        });
+    if (managed && running) {
+        std::wstring message;
+        if (!runCommand(L" -s reload", message)) throw ConfigError{std::move(message)};
+    } else if (running) {
+        std::wstring message;
+        if (!reload(message)) throw ConfigError{std::move(message)};
+    }
+}
+
 bool NginxService::reload(std::wstring& message) const {
     if (!runCommand(L" -t", message)) return false;
     return runCommand(L" -s reload", message);
 }
 
+bool NginxService::accessLogNeedsRotation() const noexcept {
+    constexpr ULONGLONG limit = 8 * 1024 * 1024;
+    WIN32_FILE_ATTRIBUTE_DATA data{};
+    if (!GetFileAttributesExW(accessLog_.c_str(), GetFileExInfoStandard, &data)) return false;
+    const auto size = (static_cast<ULONGLONG>(data.nFileSizeHigh) << 32) | data.nFileSizeLow;
+    return size >= limit;
+}
+
+void NginxService::rotateAccessLog(Process* master) const {
+    DWORD pid = 0, error = 0;
+    UniqueHandle record;
+    if (master) {
+        record = readPid(pid, error);
+        if (!record || pid != master->pid() || !master->isRunning()) return;
+    }
+    auto backup = accessLog_;
+    backup += L".1";
+    if (!MoveFileExW(accessLog_.c_str(), backup.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        logEvent(L"[WARN] Could not rotate Nginx access log.");
+        return;
+    }
+    if (!master) return;
+
+    std::wstring message;
+    if (!runCommand(L" -s reopen", message)) {
+        MoveFileExW(backup.c_str(), accessLog_.c_str(), 0);
+        logEvent(L"[WARN] Could not reopen Nginx access log after rotation.");
+    }
+}
 } // namespace yeet

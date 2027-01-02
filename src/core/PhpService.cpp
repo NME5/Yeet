@@ -44,7 +44,9 @@ std::wstring PhpService::arguments(const ServiceConfig& config) {
         options = L"-c \"" + ini.wstring() + L"\"";
     }
     const auto log = (std::filesystem::path(config.workingDirectory) / L"logs/yeet-php-error.log").wstring();
-    return options + L" -d log_errors=1 -d \"error_log=" + log + L"\" " + config.arguments;
+    const auto body = std::to_wstring(config.maxBodyMb) + L"M";
+    return options + L" -d log_errors=1 -d \"error_log=" + log + L"\" -d cgi.fix_pathinfo=0" +
+        L" -d upload_max_filesize=" + body + L" -d post_max_size=" + body + L" " + config.arguments;
 }
 bool PhpService::verifyStarted(Process& process, const ServiceConfig& config, std::wstring& message) {
     DWORD code = 0, error = 0;

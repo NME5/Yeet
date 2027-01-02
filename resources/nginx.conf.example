@@ -1,6 +1,8 @@
-# Yeet-managed configuration. Paths and ports are filled by Yeet Setup.
-# Yeet supplies a dedicated pid directive; do not add a pid directive here.
+# Yeet-managed configuration.
+# Yeet renders this template before starting or reloading Nginx.
+# Yeet supplies the PID directive when it launches Nginx.
 worker_processes 1;
+worker_shutdown_timeout 5s;
 error_log logs/yeet-nginx-error.log notice;
 
 events {
@@ -8,24 +10,35 @@ events {
 }
 
 http {
-    include mime.types;
+    @MIME_TYPES@
     default_type application/octet-stream;
-    access_log off;
+    server_tokens off;
+    client_max_body_size @MAX_BODY@;
+    fastcgi_read_timeout @FASTCGI_TIMEOUT@;
+    @ACCESS_LOG@
+
     server {
-        listen 127.0.0.1:@YEET_HTTP_PORT@;
-        server_name localhost;
-        root "@YEET_WEB_ROOT@";
-        index index.php index.html;
-        location / {
-            try_files $uri $uri/ =404;
-        }
-        location ~ \.php$ {
-            try_files $uri =404;
-            include fastcgi_params;
-            fastcgi_pass 127.0.0.1:@YEET_FASTCGI_PORT@;
-            fastcgi_param SCRIPT_FILENAME $realpath_root$fastcgi_script_name;
-            fastcgi_param REDIRECT_STATUS 200;
-        }
+        listen 127.0.0.1:@HTTP_PORT@ default_server;
+        server_name _;
+        return 404;
     }
-    include "@YEET_CONFIG_ROOT@/generated/sites/*.conf";
+
+    server {
+        listen 127.0.0.1:@HTTP_PORT@;
+        server_name localhost 127.0.0.1;
+        root "@WEB_ROOT@";
+        index index.php index.html;
+        absolute_redirect off;
+        @PROTECTION@
+        @PHPMYADMIN@
+
+        location = / {}
+        location ~* "^/[^/]+\.php$" {
+            @PHP_HANDLER@
+        }
+        location ~ "^/[^/]+$" { try_files $uri =404; }
+        location / { return 404; }
+    }
+
+    @PROJECTS@
 }

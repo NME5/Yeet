@@ -10,22 +10,13 @@ std::wstring readString(const wchar_t* section, const wchar_t* key, const std::w
     GetPrivateProfileStringW(section, key, fallback.c_str(), value, static_cast<DWORD>(std::size(value)), file.c_str());
     return value;
 }
-unsigned short readPort(const wchar_t* key, unsigned short fallback, const std::filesystem::path& file) {
-    const auto value = readString(L"ports", key, std::to_wstring(fallback), file);
-    unsigned number = 0;
-    if (value.empty() || value.size() > 5) throw ConfigError{L"Invalid port in yeet.ini: " + std::wstring(key)};
-    for (wchar_t c : value) {
-        if (c < L'0' || c > L'9') throw ConfigError{L"Invalid port in yeet.ini: " + std::wstring(key)};
-        number = number * 10 + static_cast<unsigned>(c - L'0');
-    }
-    if (!number || number > 65535) throw ConfigError{L"Port outside 1-65535 in yeet.ini: " + std::wstring(key)};
-    return static_cast<unsigned short>(number);
+unsigned readNumber(const wchar_t* section, const wchar_t* key, unsigned fallback,
+    unsigned minimum, unsigned maximum, const std::filesystem::path& file) {
+    const auto text = readString(section, key, std::to_wstring(fallback), file);
+    return parseSettingNumber(text, std::wstring(section) + L"." + key, minimum, maximum);
 }
-bool readBoolean(const wchar_t* key, bool fallback, const std::filesystem::path& file) {
-    const auto value = readString(L"app", key, fallback ? L"1" : L"0", file);
-    if (value == L"1") return true;
-    if (value == L"0") return false;
-    throw ConfigError{L"Invalid boolean in yeet.ini: " + std::wstring(key) + L" (use 0 or 1)."};
+unsigned short readPort(const wchar_t* key, unsigned short fallback, const std::filesystem::path& file) {
+    return static_cast<unsigned short>(readNumber(L"ports", key, fallback, 1, 65535, file));
 }
 std::filesystem::path executableFor(const std::filesystem::path& folder, const std::wstring& service) {
     if (service == L"nginx") return folder / L"nginx.exe";
@@ -73,24 +64,24 @@ std::vector<ServiceConfig> ServiceRegistry::available(const std::filesystem::pat
     const auto base = root / L"bin" / service;
     const auto flat = executableFor(base, service);
     std::error_code error;
-    if (std::filesystem::is_regular_file(flat, error)) result.push_back({service, L"default", flat.wstring(), flat.parent_path().wstring(), {}, {}, {}, {}, {}, 0});
+    if (std::filesystem::is_regular_file(flat, error)) result.push_back({service, L"default", flat.wstring(), flat.parent_path().wstring(), {}, {}, {}, {}, {}, 0, 64});
     error.clear();
     if (std::filesystem::is_directory(base, error)) {
         for (const auto& entry : std::filesystem::directory_iterator(base, error)) {
             if (error || !entry.is_directory(error)) continue;
             const auto executable = executableFor(entry.path(), service);
-            if (std::filesystem::is_regular_file(executable, error)) result.push_back({service, entry.path().filename().wstring(), executable.wstring(), executable.parent_path().wstring(), {}, {}, {}, {}, {}, 0});
+            if (std::filesystem::is_regular_file(executable, error)) result.push_back({service, entry.path().filename().wstring(), executable.wstring(), executable.parent_path().wstring(), {}, {}, {}, {}, {}, 0, 64});
         }
     }
     std::sort(result.begin(), result.end(), [](const auto& a, const auto& b) { return versionLess(a.version, b.version); });
     return result;
 }
 AppConfig ServiceRegistry::scan(const std::filesystem::path& root,
-    std::wstring_view overrideService, std::wstring_view overrideVersion) {
+    std::wstring_view overrideService, std::wstring_view overrideVersion, const std::filesystem::path& settingsFile) {
     AppConfig config;
-    const auto file = root / L"yeet.ini";
+    const auto file = settingsFile.empty() ? root / L"yeet.ini" : settingsFile;
     config.settings.tld = readString(L"app", L"tld", L"test", file);
-    config.settings.autoStart = readBoolean(L"auto_start", false, file);
+    config.settings.autoStart = readNumber(L"app", L"auto_start", 0, 0, 1, file) != 0;
     for (auto& character : config.settings.tld)
         if (character >= L'A' && character <= L'Z') character += L'a' - L'A';
     const auto& tld = config.settings.tld;
@@ -104,6 +95,11 @@ AppConfig ServiceRegistry::scan(const std::filesystem::path& root,
     config.settings.mysqlPort = readPort(L"mysql", 3306, file);
     config.settings.mariaDbPort = readPort(L"mariadb", 3307, file);
     config.settings.postgresqlPort = readPort(L"postgresql", 5432, file);
+    auto& web = config.settings.web;
+    web.maxBodyMb = readNumber(L"web", L"max_body_mb", web.maxBodyMb, 1, 2048, file);
+    web.fastcgiReadTimeout = readNumber(L"web", L"fastcgi_read_timeout", web.fastcgiReadTimeout, 1, 3600, file);
+    web.phpWorkers = readNumber(L"web", L"php_workers", web.phpWorkers, 1, 8, file);
+    web.accessLog = readNumber(L"web", L"access_log", 0, 0, 1, file) != 0;
     for (const auto* name : {L"nginx", L"php", L"mysql", L"mariadb", L"postgresql"}) {
         const auto versions = available(root, name);
         auto selected = overrideService == name && !overrideVersion.empty()
@@ -122,11 +118,14 @@ AppConfig ServiceRegistry::scan(const std::filesystem::path& root,
         auto service = *match;
         if (service.name == L"nginx") service.port = config.settings.httpPort;
         if (service.name == L"php") {
-            service.arguments = L"-b 127.0.0.1:" + std::to_wstring(config.settings.fastcgiPort);
+            service.port = config.settings.fastcgiPort;
+            service.maxBodyMb = web.maxBodyMb;
+            service.arguments = L"-b 127.0.0.1:" + std::to_wstring(service.port);
             wchar_t path[32768]{};
             const DWORD pathLength = GetEnvironmentVariableW(L"PATH", path, static_cast<DWORD>(std::size(path)));
             const std::wstring inheritedPath = pathLength && pathLength < std::size(path) ? std::wstring(path, pathLength) : L"";
             service.environment.push_back(L"PHP_FCGI_MAX_REQUESTS=0");
+            service.environment.push_back(L"PHP_FCGI_CHILDREN=" + std::to_wstring(web.phpWorkers > 1 ? web.phpWorkers : 0));
             service.environment.push_back(L"PATH=" + std::filesystem::path(service.workingDirectory).wstring() + L";" + inheritedPath);
         }
         if (service.name == L"mysql" || service.name == L"mariadb") {
@@ -135,8 +134,8 @@ AppConfig ServiceRegistry::scan(const std::filesystem::path& root,
             const auto bin = std::filesystem::path(service.executable).parent_path();
             const auto installation = bin.parent_path();
             service.workingDirectory = installation.wstring();
-            const std::wstring monitorOption = service.name == L"mysql" ? L"--no-monitor " : L"";
-            service.arguments = monitorOption + L"--basedir=\"" + installation.wstring() + L"\" --datadir=\"" +
+            const std::wstring mysqlOptions = service.name == L"mysql" ? L"--no-monitor --mysqlx=0 " : L"";
+            service.arguments = mysqlOptions + L"--basedir=\"" + installation.wstring() + L"\" --datadir=\"" +
                 service.dataDirectory + L"\" --port=" + std::to_wstring(service.port) + L" --bind-address=127.0.0.1 --console";
             service.gracefulExecutable = (bin / L"mysqladmin.exe").wstring();
             service.gracefulArguments = L"--protocol=TCP --host=127.0.0.1 --port=" + std::to_wstring(service.port) + L" -u root shutdown";
